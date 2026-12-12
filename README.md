@@ -31,3 +31,28 @@ vivado -mode batch -source ~/fpga/ultra96v2-kansas/rebuild_kansas.tcl -tclargs i
 
 Check the impl reports for WNS, and that the IP's `ipshared/.../mipscore.v`
 matches `hdl/mipscore.v` before trusting a bitstream.
+
+## Run (on the board)
+
+```
+make -C arm
+arm/kansas_arm -f simpleImage.somerset.elf          # Linux on the minimal board (console = stdio)
+arm/kansas_arm --mac pm8600.rom --hd hd753.img      # the Mac (^C stops)
+```
+
+`--mac` runs somerset's board model (`mac_board_t`, the same code as
+`kansas_core --mac`) behind the window, with guest RAM, the ROM and Control's
+VRAM in the FPGA's DRAM.  Device DMA is made coherent by snooping each line out
+of the core's caches (`arm_snoop.sv`); a held window load is NACKed meanwhile
+(the window's retry answer, re-issued by the L2).  `--cdr`, `--input` and
+`--fbdump` are as in `kansas_core`.
+
+The screen, keyboard and mouse over VNC:
+
+```
+arm/kansas_vnc.sh start             # Xtightvnc :5, VNC on port 5905
+DISPLAY=:5 XAUTHORITY=/home/root/.kansasvnc.auth arm/kansas_arm --mac pm8600.rom --hd hd753.img --display :5
+```
+
+Left Alt is Command and right Alt is Option. The pointer is absolute, so
+the Mac's cursor is steered to it.

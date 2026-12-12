@@ -1,5 +1,6 @@
 /* kansas_arm.cc -- the ARM side of Kansas (the somerset Power Mac 8600 SoC) on
- * the Ultra96-v2, for now its Linux bring-up (plan A): the minimal board.
+ * the Ultra96-v2: the Mac (--mac, below) or its Linux bring-up (plan A, -f):
+ * the minimal board.
  *
  * The PL runs kansas_soc (the somerset core and its caches, ip_hdl's wrapper);
  * every access outside RAM, the ROM and the VRAM is a record in the window's
@@ -18,7 +19,27 @@
  * pc 0xfff00100), runs the stub, which rfi's to the kernel's entry in real
  * mode with the vectors at 0.  Guest memory is big-endian: byte i of DDR is
  * guest byte i.  The console: the 16550's transmit goes to stdout, receive
- * polls stdin (raw).  A store to sim-control (poweroff) ends the run. */
+ * polls stdin (raw).  A store to sim-control (poweroff) ends the run.
+ *
+ * --mac ROM: the Mac (as kansas_core --mac): mac_board_t, somerset's board
+ * model, serves the window, as in co-sim, with these differences:
+ *   - its guest memory (state_t's sparse_mem) is the DRAM: RAM at pa 0 and the
+ *     ROM at pa 0xffc00000 are mappings of DDR 0 and ROM_DDR, and Control's
+ *     VRAM (mac_board_t::use_vram) is VRAM_DDR, which the core's lane 0 serves;
+ *   - its time is the wall clock (16 ns per "instruction", s->icnt), not the
+ *     instructions retired: the core keeps its own timebase and decrementer;
+ *   - DMA (top.cc's coherence, done synchronously): a write to RAM is queued
+ *     per 16-byte line and, after the record that caused it is answered, each
+ *     line is snooped out of the core's caches (arm_snoop.sv, WBINV), written
+ *     to DDR and snooped again (a copy the core fetched meanwhile); a read
+ *     waits until its lines have been snooped.  A snoop waits for the L2, which
+ *     cannot take it while the core waits on a held window load: that load is
+ *     NACKed (win_nack_held), and re-issued by the L2 after the snoop.  The
+ *     interrupt output is written only once the queue is empty;
+ *   - --display: the screen and ADB input on an X display (x_display.cc,
+ *     kansas_vnc.sh).  The mouse is steered closed loop on the Mac's RawMouse
+ *     (0x82c), which the ARM re-reads from DDR after snooping its line every
+ *     MOUSE_SNOOP_NS. */
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,10 +53,15 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <deque>
+#include <set>
 #include <boost/program_options.hpp>
 #include "driver.hh"
 #include "sysboard.hh"
 #include "win_service.h"
+#include "interpret.hh"
+#include "mac_board.hh"
+#include "x_display.hh"
 
 namespace po = boost::program_options;
 
@@ -44,6 +70,9 @@ enum {
   REG_CONTROL0 = 0x00, REG_STATUS = 0x03, REG_CONTROL = 0x04, REG_RESUME_PC = 0x05,
   REG_BASE = 0x06, REG_LAST_PC = 0x07, REG_MAGIC = 0x08, REG_MASK = 0x08,
   REG_INSNS = 0x28, REG_CYCLE_LO = 0x2a, REG_CYCLE_HI = 0x2b,
+  REG_SNOOP_SEQ = 0x0d, REG_SNOOP_LINE = 0x0f,   /* write: arm_snoop line pa[35:4], then seq */
+  REG_SNOOP_DONE = 0x30,   /* read : arm_snoop's done seq */
+  REG_WIN_HELD = 0x21,     /* read : the window's held load, {pend, recno} */
   REG_EXT_IRQ = 0x2a,      /* write : [0] the board's interrupt output */
   REG_VRAM_WIDE = 0x35,    /* write : [0] Control's wide mode */
   REG_VRAM_BASE = 0x36,    /* write : Control's BAR 2 (0 = unset) */
@@ -55,10 +84,27 @@ static const uint64_t DRAM_SIZE = 496ULL << 20;   /* reserved by the kernel: nev
 static const uint32_t RAM_SIZE = 0x10000000u;     /* machine.vh PPC_RAM_TOP */
 static const uint32_t ROM_DDR = 0x10000000u;      /* kansas_soc ROM_DDR */
 static const uint32_t RESET_PC = 0xfff00100u;
+static const uint32_t ROM_PA = 0xffc00000u, ROM_SIZE = 4u << 20;
+static const uint32_t VRAM_DDR = 0x18000000u;     /* kansas_soc VRAM_DDR */
+static const uint32_t RAW_MOUSE_LINE = 0x820u;    /* the Mac's RawMouse, 0x82c */
+static const uint64_t MOUSE_SNOOP_NS = 5000000;
 
 static Driver *g_d = nullptr;
 static sysboard_t g_sysb;
 static volatile sig_atomic_t g_stop = 0;
+static win_svc_t g_win;
+/* --mac */
+static state_t *g_s = nullptr;
+static mac_board_t *g_mac = nullptr;
+static uint32_t g_snoop_seq = 0;
+static uint64_t g_snoops = 0, g_out_snoops = 0;
+static bool g_steer = false;   /* --display or --input: the mouse is steered */
+
+static uint64_t mono_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
 
 static void on_int(int) {
   g_stop = 1;
@@ -80,10 +126,86 @@ static uint64_t read64(uint32_t lo_reg) {
   }
 }
 
+/* one line out of the core's caches (WBINV), so DRAM holds its latest data */
+static void snoop_line(uint32_t line) {
+  win_wmb();
+  g_d->write32(REG_SNOOP_LINE, line >> 4);
+  g_d->write32(REG_SNOOP_SEQ, ++g_snoop_seq);
+  while(g_d->read32(REG_SNOOP_DONE) != g_snoop_seq) {
+    /* the L2 takes the snoop only while the core is not waiting on us */
+    win_nack_held(&g_win, g_d->read32(REG_WIN_HELD));
+  }
+  win_rmb();
+  ++g_snoops;
+}
+
+/* the board's DMA (top.cc's kansas_dma_wr / kansas_dma_rd_ready): a line with
+ * no bytes is an outbound read's snoop */
+struct dma_line_t {
+  uint32_t line = 0;
+  uint8_t data[16] = {0};
+  uint16_t mask = 0;
+};
+static std::deque<dma_line_t> g_dma_lines;
+static std::set<uint32_t> g_out_pending, g_out_clean;
+static bool dma_rd_ready(uint32_t a, uint32_t len) {
+  bool ready = true;
+  for(uint32_t l = a & ~15u; l < a + len; l += 16) {
+    if(g_out_clean.count(l)) {
+      continue;
+    }
+    ready = false;
+    if(not g_out_pending.count(l)) {
+      dma_line_t d;
+      d.line = l;
+      g_dma_lines.push_back(d);
+      g_out_pending.insert(l);
+      ++g_out_snoops;
+    }
+  }
+  if(ready) {
+    for(uint32_t l = a & ~15u; l < a + len; l += 16) {
+      g_out_clean.erase(l);
+    }
+  }
+  return ready;
+}
+static void dma_wr(uint32_t a, uint8_t v) {
+  if(g_dma_lines.empty() or (g_dma_lines.back().line != (a & ~15u))) {
+    dma_line_t l;
+    l.line = a & ~15u;
+    g_dma_lines.push_back(l);
+  }
+  dma_line_t &l = g_dma_lines.back();
+  l.data[a & 15] = v;
+  l.mask |= static_cast<uint16_t>(1u << (a & 15));
+}
+/* land the queued DMA: never while a record is being served (its load may
+ * hold the core, and only after its answer may the core see the data) */
+static void dma_drain() {
+  while(not g_dma_lines.empty()) {
+    const dma_line_t &l = g_dma_lines.front();
+    snoop_line(l.line);
+    if(l.mask != 0) {
+      uint8_t *p = g_s->mem.mem + l.line;
+      for(uint32_t k = 0; k < 16; k++) {
+	if((l.mask >> k) & 1) {
+	  p[k] = l.data[k];
+	}
+      }
+      snoop_line(l.line);
+    }
+    if(g_out_pending.erase(l.line)) {
+      g_out_clean.insert(l.line);
+    }
+    g_dma_lines.pop_front();
+  }
+}
+
 /* a record's lanes are in address order; the board's values are big-endian
  * (top.cc's win_dev_read / win_dev_write) */
 static uint64_t win_read(void *, uint64_t pa, uint32_t bytes) {
-  const uint64_t v = g_sysb.ld(static_cast<uint32_t>(pa), bytes);
+  const uint64_t v = g_mac ? g_mac->ld(static_cast<uint32_t>(pa), bytes) : g_sysb.ld(static_cast<uint32_t>(pa), bytes);
   uint64_t le = 0;
   for(uint32_t i = 0; i < bytes; i++) {
     le |= ((v >> (8 * (bytes - 1 - i))) & 0xff) << (8 * i);
@@ -95,7 +217,12 @@ static void win_write(void *, uint64_t pa, uint64_t v, uint32_t bytes) {
   for(uint32_t i = 0; i < bytes; i++) {
     be = (be << 8) | ((v >> (8 * i)) & 0xff);
   }
-  g_sysb.st(static_cast<uint32_t>(pa), bytes, be);
+  if(g_mac) {
+    g_mac->st(static_cast<uint32_t>(pa), bytes, be);
+  }
+  else {
+    g_sysb.st(static_cast<uint32_t>(pa), bytes, be);
+  }
 }
 
 static uint32_t be32(const uint8_t *p) {
@@ -149,21 +276,86 @@ static bool load_kernel(const std::string &fn, uint8_t *dram, uint32_t &entry) {
   return true;
 }
 
+/* --mac: the board's guest memory is the DRAM: map DDR over its sparse_mem
+ * (RAM at pa 0, the ROM at ROM_PA), uncached as kansas_arm's own mapping */
+static bool map_guest(sparse_mem *sm, int fd, uint64_t phys_addr) {
+  const struct {
+    uint32_t pa, ddr, size;
+  } maps[] = {{0, 0, RAM_SIZE}, {ROM_PA, ROM_DDR, ROM_SIZE}};
+  for(const auto &m : maps) {
+    void *v = mmap(sm->mem + m.pa, m.size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, phys_addr + m.ddr);
+    if(v != sm->mem + m.pa) {
+      perror("kansas_arm: mapping guest memory");
+      return false;
+    }
+  }
+  return true;
+}
+
+/* --mac: the board between records -- its time, its events and input, the
+ * DMA, and what it tells the SoC (the interrupt, Control's VRAM BAR and mode) */
+static void mac_tick(uint64_t t0) {
+  static uint32_t irq = ~0u, vbase = ~0u, vwide = ~0u;
+  static uint64_t next_mouse = 0;
+  g_s->icnt = (mono_ns() - t0) >> 4;
+  g_mac->after_insn(true, false);
+  if(g_s->icnt >= g_mac->input_wake) {
+    g_mac->input_step();
+  }
+  std::deque<x_input_t> in;
+  x_display_input(&in);
+  for(const x_input_t &e : in) {
+    if(e.kind == x_input_t::KEY) {
+      g_mac->host_key(e.adb, not e.down);
+    }
+    else if(e.kind == x_input_t::MOVE) {
+      g_mac->host_mouse(e.x, e.y);
+    }
+    else {
+      g_mac->host_button(e.down);
+    }
+  }
+  if(g_steer and (g_s->icnt >= next_mouse)) {
+    snoop_line(RAW_MOUSE_LINE);
+    next_mouse = g_s->icnt + (MOUSE_SNOOP_NS >> 4);
+  }
+  dma_drain();
+  const uint32_t ni = g_s->ext_int ? 1 : 0, nb = g_mac->soc_vram_base(), nw = g_mac->soc_vram_wide() ? 1 : 0;
+  if(ni != irq) {
+    g_d->write32(REG_EXT_IRQ, ni);
+    irq = ni;
+  }
+  if(nb != vbase) {
+    g_d->write32(REG_VRAM_BASE, nb);
+    vbase = nb;
+  }
+  if(nw != vwide) {
+    g_d->write32(REG_VRAM_WIDE, nw);
+    vwide = nw;
+  }
+}
+
 int main(int argc, char *argv[]) {
-  std::string kernel;
+  std::string kernel, mac_rom, cdr, hd, input, fbdump, display;
   uint64_t control = 0xa0050000ULL;   /* the BD address of the axi_is_the_worst slave (Kodiak's) */
   try {
     po::options_description desc("Options");
     desc.add_options()
       ("help", "Print help messages")
-      ("kernel,f", po::value<std::string>(&kernel)->required(), "Linux (simpleImage.somerset.elf, with its initramfs)")
+      ("kernel,f", po::value<std::string>(&kernel), "Linux (simpleImage.somerset.elf, with its initramfs) on the minimal board")
+      ("mac", po::value<std::string>(&mac_rom), "the Mac: boot this 4MB Old World ROM (the 8600's)")
+      ("cdr", po::value<std::string>(&cdr), "--mac: a CD-ROM image (external SCSI ID 3)")
+      ("hd", po::value<std::string>(&hd), "--mac: a hard disk image, written in place (external SCSI ID 0)")
+      ("input", po::value<std::string>(&input), "--mac: a script of mouse/keyboard input (as ppc_iss --input)")
+      ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
+      ("display", po::value<std::string>(&display), "--mac: the screen, keyboard and mouse on this X display (kansas_vnc.sh)")
       ("control", po::value<uint64_t>(&control), "physical address of the S00_AXI registers")
       ;
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
-    if(vm.count("help")) {
+    if(vm.count("help") or (kernel.empty() == mac_rom.empty())) {
       std::cout << desc << "\n";
-      return 0;
+      return vm.count("help") ? 0 : -1;
     }
     po::notify(vm);
   }
@@ -198,23 +390,61 @@ int main(int argc, char *argv[]) {
   uint8_t *dram = static_cast<uint8_t*>(v);
   memset(dram, 0, DRAM_SIZE);
 
-  /* the kernel, and the stub at the reset vector */
-  uint32_t entry = 0;
-  if(not load_kernel(kernel, dram, entry)) {
-    return 1;
-  }
-  uint32_t stub[8];
-  sysboard_reset_stub(entry, stub);
-  uint8_t *sp = dram + ROM_DDR + (RESET_PC & 0x3fffffu);
-  for(int i = 0; i < 8; i++) {
-    for(int b = 0; b < 4; b++) {
-      sp[4 * i + b] = static_cast<uint8_t>(stub[i] >> (24 - 8 * b));
+  if(not mac_rom.empty()) {
+    /* the Mac: its board, its memory the DRAM's */
+    sparse_mem *sm = new sparse_mem();
+    if(not map_guest(sm, fd, phys_addr)) {
+      return 1;
     }
+    g_s = new state_t(*sm);
+    g_mac = new mac_board_t(g_s);
+    g_mac->ram_size = RAM_SIZE;   /* the SoC's (machine.vh PPC_RAM_TOP), as kansas_core --mac */
+    if(not g_mac->load_rom(mac_rom)) {
+      fprintf(stderr, "kansas_arm: %s is not a 4MB ROM image\n", mac_rom.c_str());
+      return 1;
+    }
+    if(not g_mac->attach_cdrom(cdr)) {
+      fprintf(stderr, "kansas_arm: cannot open CD-ROM image %s\n", cdr.c_str());
+      return 1;
+    }
+    if(not hd.empty() and not g_mac->attach_hd(hd)) {
+      fprintf(stderr, "kansas_arm: cannot open hard disk image %s\n", hd.c_str());
+      return 1;
+    }
+    if(not input.empty() and not g_mac->input_open(input)) {
+      fprintf(stderr, "kansas_arm: cannot open input script %s\n", input.c_str());
+      return 1;
+    }
+    g_mac->use_vram(dram + VRAM_DDR);
+    g_steer = not display.empty() or not input.empty();
+    g_mac->dma_wr_hook = dma_wr;
+    g_mac->dma_rd_ready_hook = dma_rd_ready;
+    if(not display.empty() and not x_display_start(display, g_mac, phys_addr + VRAM_DDR)) {
+      return 1;
+    }
+    printf("kansas_arm: DRAM at 0x%llx, the Mac ROM %s\n", static_cast<unsigned long long>(phys_addr),
+	   mac_rom.c_str());
   }
-  printf("kansas_arm: DRAM at 0x%llx, kernel entry 0x%08x, stub at 0x%08x\n",
-	 static_cast<unsigned long long>(phys_addr), entry, RESET_PC);
+  else {
+    /* the kernel, and the stub at the reset vector */
+    uint32_t entry = 0;
+    if(not load_kernel(kernel, dram, entry)) {
+      return 1;
+    }
+    uint32_t stub[8];
+    sysboard_reset_stub(entry, stub);
+    uint8_t *sp = dram + ROM_DDR + (RESET_PC & 0x3fffffu);
+    for(int i = 0; i < 8; i++) {
+      for(int b = 0; b < 4; b++) {
+	sp[4 * i + b] = static_cast<uint8_t>(stub[i] >> (24 - 8 * b));
+      }
+    }
+    printf("kansas_arm: DRAM at 0x%llx, kernel entry 0x%08x, stub at 0x%08x\n",
+	   static_cast<unsigned long long>(phys_addr), entry, RESET_PC);
+  }
+  close(fd);
 
-  win_svc_t win;
+  win_svc_t &win = g_win;
   win_dev_t dev;
   dev.ctx = nullptr;
   dev.read = win_read;
@@ -227,7 +457,7 @@ int main(int argc, char *argv[]) {
   g_d->write32(REG_CONTROL0, 0);
   for(uint32_t r : {(uint32_t)WIN_DB_ANS_LO, (uint32_t)WIN_DB_ANS_HI, (uint32_t)WIN_DB_ANS_SEQ,
 		    (uint32_t)WIN_DB_CONS, (uint32_t)REG_EXT_IRQ, (uint32_t)REG_VRAM_WIDE,
-		    (uint32_t)REG_VRAM_BASE}) {
+		    (uint32_t)REG_VRAM_BASE, (uint32_t)REG_SNOOP_SEQ}) {
     g_d->write32(r, 0);
   }
   g_d->write32(REG_RESUME_PC, RESET_PC);
@@ -258,7 +488,11 @@ int main(int argc, char *argv[]) {
   }
   signal(SIGINT, on_int);
   setvbuf(stdout, nullptr, _IONBF, 0);
+  const uint64_t t0 = mono_ns();
   while(not g_stop and not g_sysb.halted) {
+    if(g_mac) {
+      mac_tick(t0);
+    }
     if(not win_service_one(&win)) {
       continue;
     }
@@ -270,6 +504,7 @@ int main(int argc, char *argv[]) {
   if(tty) {
     tcsetattr(0, TCSANOW, &old_tio);
   }
+  x_display_stop();
   const uint64_t insns = read64(REG_INSNS), cycles = read64(REG_CYCLE_LO);
   printf("\nkansas_arm: %s, %llu insns, %llu cycles, ipc %.3f, last pc 0x%08x\n",
 	 g_sysb.halted ? "sim-control exit" : "stopped",
@@ -278,8 +513,17 @@ int main(int argc, char *argv[]) {
   if(g_sysb.halted) {
     printf("kansas_arm: exit(%d)\n", g_sysb.exit_code);
   }
-  printf("kansas_arm: %llu records (%llu stores, %llu reads, %llu bad)\n",
+  printf("kansas_arm: %llu records (%llu stores, %llu reads, %llu bad), %llu loads NACKed\n",
 	 static_cast<unsigned long long>(win.cons), static_cast<unsigned long long>(win.stores),
-	 static_cast<unsigned long long>(win.reads), static_cast<unsigned long long>(win.bad_records));
+	 static_cast<unsigned long long>(win.reads), static_cast<unsigned long long>(win.bad_records),
+	 static_cast<unsigned long long>(win.nacks));
+  if(g_mac) {
+    printf("kansas_arm: %llu line snoops (%llu for outbound DMA)\n", static_cast<unsigned long long>(g_snoops),
+	   static_cast<unsigned long long>(g_out_snoops));
+    g_mac->report();
+    if(not fbdump.empty()) {
+      g_mac->fb_dump(fbdump.c_str());
+    }
+  }
   return g_sysb.halted ? g_sysb.exit_code : 0;
 }

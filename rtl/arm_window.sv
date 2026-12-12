@@ -1,4 +1,4 @@
-// copied unchanged from electric-vlasic rtl/common/arm_window.sv (e7c0e6f, same author)
+// from electric-vlasic rtl/common/arm_window.sv (e7c0e6f, same author), plus Kodiak's retry answer
 // -----------------------------------------------------------------------------
 // arm_window.sv -- a board's I/O space served by software on the ARM (shared by
 // both Electric Vlasic platforms).
@@ -27,13 +27,17 @@
 //   [62:55]  byte mask: lane i = the byte at pa + i
 //   [63]     type: 0 STORE, 1 READ
 //   [127:64] lane[0..7]: the store data (zero for a READ)
-// The answer: ans_lo = lanes 0-3, ans_hi = lanes 4-7; ans_seq = {18'd0, recno[13:0]}.
+// The answer: ans_lo = lanes 0-3, ans_hi = lanes 4-7; ans_seq = {1'b0, retry, 16'd0, recno[13:0]}.
 // Kodiak's record held recno[20:0] and pa[35:3], with a 2-bit type for its atomics.
 //
 // Differences from Kodiak's: no ATOMIC records (Alpha has no locked access to
-// I/O space), and no bus-error / retry answer -- axpcore has no bus-error input
-// (a Tsunami master abort reads as all ones, which the board model returns),
-// and with no DMA engine the ARM never snoops the core, so it never NACKs.
+// I/O space), and no bus-error answer -- axpcore has no bus-error input (a
+// Tsunami master abort reads as all ones, which the board model returns).
+// Kansas: Kodiak's retry answer (a NACK, an MBus relinquish-and-retry): the
+// Mac's DMA has the ARM snoop the core's caches, which the L2 cannot do while
+// it waits for a held load, so that load is answered "retry" (no data) and
+// re-issued by the L2 as a new record; the ARM drops the NACKed record
+// unperformed (win_service.h).
 //
 // Ring slot of record n = (n-1) mod RING_N.  prod (records written, LE u32) is
 // published at PROD_PA after every READ record, whenever the queue drains, and
@@ -56,12 +60,13 @@ module arm_window #(parameter logic [31:0] RING_PA    = 32'h1e200000,
     input  logic [15:0]           mask,
     input  logic [127:0]          wdata,
     output logic                  done,           // 1-cycle: the access is complete
+    output logic                  retry,          // with done: NACKed (re-issue the access)
     output logic [127:0]          rdata,          // valid with done (loads)
     // ---- ARM doorbells (S00_AXI) ----
     input  logic [31:0]           cons,           // records the ARM has consumed
     input  logic [31:0]           ans_lo,         // answer lanes 0-3
     input  logic [31:0]           ans_hi,         // answer lanes 4-7
-    input  logic [31:0]           ans_seq,        // {18'd0, recno[13:0]}
+    input  logic [31:0]           ans_seq,        // {1'b0, retry, 16'd0, recno[13:0]}
     // ---- debug readback ----
     output logic [31:0]           prod,
     output logic                  drained,        // every record so far consumed by the ARM
@@ -93,6 +98,7 @@ module arm_window #(parameter logic [31:0] RING_PA    = 32'h1e200000,
    logic [31:0]  r_wait_seq, n_wait_seq;
    logic [31:0]  r_assigned, n_assigned;  // recno of the last record built
    logic         r_done, n_done;
+   logic         r_retry, n_retry;
    logic [127:0] r_rdata, n_rdata;
 
    // ---- writer ----
@@ -111,6 +117,7 @@ module arm_window #(parameter logic [31:0] RING_PA    = 32'h1e200000,
    logic [31:0]  t_ring_addr, t_prod_addr;
 
    assign done           = r_done;
+   assign retry          = r_retry;
    assign rdata          = r_rdata;
    assign prod           = r_published;
    /* the ARM consumes a record after serving it (win_service.h), so once cons
@@ -145,6 +152,7 @@ module arm_window #(parameter logic [31:0] RING_PA    = 32'h1e200000,
 	n_wait_seq  = r_wait_seq;
 	n_assigned  = r_assigned;
 	n_done      = 1'b0;
+	n_retry     = 1'b0;
 	n_rdata     = r_rdata;
 	t_enq       = 1'b0;
 	t_enq_rec   = t_rec;
@@ -198,6 +206,7 @@ module arm_window #(parameter logic [31:0] RING_PA    = 32'h1e200000,
 	  begin
 	     n_wait  = 1'b0;
 	     n_done  = 1'b1;
+	     n_retry = ans_seq[30];
 	     n_rdata = {ans_hi, ans_lo, ans_hi, ans_lo};
 	  end
      end // always_comb
@@ -317,6 +326,7 @@ module arm_window #(parameter logic [31:0] RING_PA    = 32'h1e200000,
 	     r_wait_seq  <= '0;
 	     r_assigned  <= '0;
 	     r_done      <= 1'b0;
+	     r_retry     <= 1'b0;
 	     r_rdata     <= '0;
 	     r_wstate    <= W_IDLE;
 	     r_written   <= '0;
@@ -335,6 +345,7 @@ module arm_window #(parameter logic [31:0] RING_PA    = 32'h1e200000,
 	     r_wait_seq  <= n_wait_seq;
 	     r_assigned  <= n_assigned;
 	     r_done      <= n_done;
+	     r_retry     <= n_retry;
 	     r_rdata     <= n_rdata;
 	     r_wstate    <= n_wstate;
 	     r_written   <= n_written;

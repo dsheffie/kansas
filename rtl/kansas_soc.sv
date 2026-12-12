@@ -24,7 +24,8 @@
 //                                   record per access in the staging ring,
 //                                   stores posted, loads held for the answer
 // The window's staging writes are lane 1.  The board model returns all ones
-// for an unmapped access, so there is no bus error and no retry.  The ARM
+// for an unmapped access, so there is no bus error; a load the ARM NACKs (to
+// snoop the caches for a DMA) is answered retry and re-issued by the L2.  The ARM
 // writes vram_base (Control's BAR 2; 0 = not yet set) and vram_wide (Control's
 // wide mode) as the board model changes them, and drives ext_irq (Grand
 // Central's interrupt output).  Everything else is core_l1d_l1i's, under the
@@ -297,6 +298,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    wire [15:0] 		 c_req_mask;
    wire 		 c_req_uncached;
    wire 		 c_rsp_valid;
+   wire 		 c_rsp_retry;
    wire [127:0] 	 c_rsp_load_data;
 
    core_l1d_l1i core (
@@ -408,7 +410,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
 		.mem_req_uncached(c_req_uncached),
 		.mem_rsp_valid(c_rsp_valid),
 		.mem_rsp_bad(1'b0),
-		.mem_rsp_retry(1'b0),
+		.mem_rsp_retry(c_rsp_retry),
 		.mem_rsp_load_data(c_rsp_load_data)
 		);
 
@@ -486,6 +488,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    logic n_win_busy;
    wire w_win_sel = c_req_valid & w_is_win & !r_win_busy;
    wire w_win_done;
+   wire w_win_retry;
    wire [127:0] w_win_rdata;
 
    arm_window u_win
@@ -498,6 +501,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
       .mask(c_req_mask),
       .wdata(c_req_store_data),
       .done(w_win_done),
+      .retry(w_win_retry),
       .rdata(w_win_rdata),
       .cons(win_cons),
       .ans_lo(win_ans_lo),
@@ -541,6 +545,8 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
      end // always_ff
 
    assign c_rsp_valid = mem_rsp_valid | w_win_done | r_drop_done;
+   /* a NACKed window load (arm_window.sv): the L2 re-issues it */
+   assign c_rsp_retry = w_win_done & w_win_retry;
    assign c_rsp_load_data = w_win_done ? w_win_rdata : mem_rsp_load_data;
 
 `ifdef VERILATOR
