@@ -353,7 +353,7 @@ int main(int argc, char *argv[]) {
       ;
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
-    if(vm.count("help") or (kernel.empty() == mac_rom.empty())) {
+    if(vm.count("help") or ((vm.count("kernel") != 0) == (vm.count("mac") != 0))) {
       std::cout << desc << "\n";
       return vm.count("help") ? 0 : -1;
     }
