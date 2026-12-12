@@ -1,0 +1,8 @@
+[submodule "somerset"]
+	path = somerset
+	url = git@github.com:dsheffie/somerset.git
+	branch = main
+[submodule "ultra96v2_driver"]
+	path = ultra96v2_driver
+	url = git@github.com:dsheffie/naive-driver-for-rv64-on-ultra96v2.git
+	branch = main

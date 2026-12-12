@@ -1,0 +1,9 @@
+hdl
+tb/kansas_core
+tb/obj_kansas/
+tb/*.o
+tb/*.d
+tb/build.log
+arm/kansas_arm
+arm/*.o
+arm/*.d

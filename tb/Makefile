@@ -1,0 +1,101 @@
+# kansas_core: the Kansas SoC co-sim -- kansas_soc (../rtl) + the somerset core
+# (the ../somerset submodule) under somerset's top.cc built with -DKANSAS_SOC,
+# with the golden ISS and the Mac board model compiled from the submodule.
+# Verilated with --prefix Vcore_l1d_l1i, so top.cc drives it as it drives the
+# bare core.
+#
+# The core is built in the FPGA's configuration (../sv2v_defines, as
+# gen_kansas_fpga.sh); KNOBS= (empty) gives machine.vh's defaults.
+#
+#   make            -> kansas_core
+#   make clean
+UNAME_S = $(shell uname -s)
+
+SOM = ../somerset
+RTL = ../rtl
+
+OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_control.o mac_swim3.o mac_escc.o fp_iss.o disassemble.o helper.o sparse_mem.o
+
+SV_SRC = $(wildcard $(RTL)/*.sv) $(wildcard $(SOM)/*.sv) $(wildcard $(SOM)/*.vh)
+
+KNOBS ?= $(shell cat ../sv2v_defines)
+VFLAGS_EXTRA += $(addprefix +define+,$(KNOBS))
+
+ifeq ($(UNAME_S),Linux)
+	CXX = clang++-16 -flto
+	MAKE = make
+	VERILATOR_ROOT_DIR = /home/dsheffie/local/share/verilator
+	VERILATOR = /home/dsheffie/local/bin/verilator
+	EXTRA_LD = -lcapstone -lboost_program_options -lboost_serialization
+endif
+
+ifeq ($(UNAME_S),Darwin)
+	CXX = clang++ -I/opt/local/include -flto
+	MAKE = make
+	VERILATOR_ROOT_DIR = /Users/dsheffie/local/share/verilator
+	VERILATOR = /Users/dsheffie/local/bin/verilator
+	EXTRA_LD = -L/opt/local/lib -lboost_program_options-mt -lboost_serialization-mt -lcapstone
+endif
+
+VERILATOR_SRC = $(VERILATOR_ROOT_DIR)/include/verilated.cpp
+VERILATOR_VCD = $(VERILATOR_ROOT_DIR)/include/verilated_vcd_c.cpp
+VERILATOR_INC = $(VERILATOR_ROOT_DIR)/include
+VERILATOR_DPI_INC = $(VERILATOR_ROOT_DIR)/include/vltstd/
+
+OPT = -O3 -g -std=c++14
+CXXFLAGS = -std=c++11 -g $(OPT) -I. -I$(SOM) -I$(VERILATOR_INC) -I$(VERILATOR_DPI_INC) -DKANSAS_SOC
+LIBS = $(EXTRA_LD) -lpthread
+
+# Berkeley SoftFloat-3 (somerset's softfloat submodule)
+SF_BUILD = $(SOM)/softfloat/build/Linux-x86_64-GCC
+SF_LIB   = $(SF_BUILD)/softfloat.a
+CXXFLAGS += -I$(SOM)/softfloat/source/include
+
+# keep the checker ISS in step with machine.vh (somerset's Makefile does the same)
+ifneq ($(shell grep -c '^`define FP_FLUSH_TO_ZERO' $(SOM)/machine.vh),0)
+CXXFLAGS += -DFP_FLUSH_TO_ZERO
+endif
+ifneq ($(shell grep -c '^`define NO_FPU' $(SOM)/machine.vh)$(findstring +define+NO_FPU,$(VFLAGS_EXTRA)),0)
+CXXFLAGS += -DNO_FPU
+endif
+$(filter-out verilated.o verilated_vcd_c.o,$(OBJ)): $(SOM)/machine.vh
+
+# STORE_CHECK=1: the co-sim store check (l1d.sv wr_log vs the ISS's store stream)
+ifeq ($(STORE_CHECK),1)
+CXXFLAGS += -DSTORE_CHECK
+VFLAGS_EXTRA += +define+ENABLE_STORE_CHECK
+endif
+
+.PHONY : all clean
+
+all: kansas_core
+
+$(SF_LIB):
+	$(MAKE) -C $(SF_BUILD)
+
+kansas_core : $(OBJ) obj_kansas/Vcore_l1d_l1i__ALL.a $(SF_LIB)
+	$(CXX) $(CXXFLAGS) $(OBJ) obj_kansas/Vcore_l1d_l1i__ALL.a $(SF_LIB) $(LIBS) -o $@
+
+top.o: $(SOM)/top.cc obj_kansas/Vcore_l1d_l1i__ALL.a
+	$(CXX) -MMD $(CXXFLAGS) -Iobj_kansas -c $< -o $@
+
+%.o: $(SOM)/%.cc
+	$(CXX) -MMD $(CXXFLAGS) -c $< -o $@
+
+verilated.o: $(VERILATOR_SRC)
+	$(CXX) -MMD $(CXXFLAGS) -c $<
+
+verilated_vcd_c.o: $(VERILATOR_VCD)
+	$(CXX) -MMD $(CXXFLAGS) -c $<
+
+$(RTL)/kansas_soc.sv : $(SOM)/core_l1d_l1i.sv $(RTL)/kansas_soc.tmpl $(RTL)/gen_kansas_soc.py
+	python3 $(RTL)/gen_kansas_soc.py $(SOM)/core_l1d_l1i.sv $(RTL)/kansas_soc.tmpl > $@
+
+obj_kansas/Vcore_l1d_l1i__ALL.a : $(SV_SRC) ../sv2v_defines
+	$(VERILATOR) -cc $(RTL)/kansas_soc.sv -y $(RTL) -y $(SOM) +incdir+$(SOM) --top-module kansas_soc --prefix Vcore_l1d_l1i --Mdir obj_kansas +define+KANSAS_SOC +define+PIPETRACE +define+ENABLE_TLB_MIRROR $(VFLAGS_EXTRA)
+	$(MAKE) OPT_FAST="-O3 -flto" -C obj_kansas -f Vcore_l1d_l1i.mk
+
+-include $(OBJ:.o=.d)
+
+clean:
+	rm -rf kansas_core $(OBJ) $(OBJ:.o=.d) obj_kansas
