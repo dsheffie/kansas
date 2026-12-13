@@ -78,6 +78,12 @@ enum {
   REG_VRAM_BASE = 0x36,    /* write : Control's BAR 2 (0 = unset) */
 };
 static const uint32_t CTRL_RESET = 1u << 0, CTRL_RESUME = 1u << 1;
+/* --bp-fault (ENABLE_DEBUG_WATCHPOINT + ENABLE_PC_TRACE bits only): bp_enable and
+ * bp_fault_only freeze retirement on a fault at slv_reg9's pc, which also stops the
+ * retire ring, so it holds the instructions leading up to the fault. */
+static const uint32_t CTRL_BP_ENABLE = 1u << 17, CTRL_BP_FAULT_ONLY = 1u << 19;
+static const uint32_t REG_BP_PC = 0x09, REG_RT_INDEX = 0x17, REG_RT_DATA = 0x18, REG_RT_STATUS = 0x19;
+static const uint32_t RT_SLOTS = 1024;   /* LG_RTRACE_ENTRIES=10 in the trace build */
 static const uint32_t STATUS_READY = 1u << 0;   /* ready_for_resume */
 static const uint32_t MAGIC = 0x7370696d;
 static const uint64_t DRAM_SIZE = 496ULL << 20;   /* reserved by the kernel: never past it */
@@ -88,6 +94,7 @@ static const uint32_t ROM_PA = 0xffc00000u, ROM_SIZE = 4u << 20;
 static const uint32_t VRAM_DDR = 0x18000000u;     /* kansas_soc VRAM_DDR */
 static const uint32_t RAW_MOUSE_LINE = 0x820u;    /* the Mac's RawMouse, 0x82c */
 static const uint64_t MOUSE_SNOOP_NS = 5000000;
+static uint64_t g_mouse_snoop_ns = MOUSE_SNOOP_NS;   /* --mouse-snoop-ms */
 
 static Driver *g_d = nullptr;
 static sysboard_t g_sysb;
@@ -317,7 +324,7 @@ static void mac_tick(uint64_t t0) {
   }
   if(g_steer and (g_s->icnt >= next_mouse)) {
     snoop_line(RAW_MOUSE_LINE);
-    next_mouse = g_s->icnt + (MOUSE_SNOOP_NS >> 4);
+    next_mouse = g_s->icnt + (g_mouse_snoop_ns >> 4);
   }
   dma_drain();
   const uint32_t ni = g_s->ext_int ? 1 : 0, nb = g_mac->soc_vram_base(), nw = g_mac->soc_vram_wide() ? 1 : 0;
@@ -335,8 +342,39 @@ static void mac_tick(uint64_t t0) {
   }
 }
 
+/* the retire ring, oldest to newest (the Henry driver's dump_pctrace, axi.cc).
+ * w0 pc, w1 resolved target, w2 data (a load's value), w3 {flags, ldst, opcode},
+ * w4 {srcA_arch[1:0], srcA_ptr, pdst, exec, gap}, w5 bits [2:0] srcA_arch[4:2]. */
+static void dump_rtrace() {
+  const uint32_t st = g_d->read32(REG_RT_STATUS);
+  const uint32_t wptr = st & 0x7fffu;
+  fprintf(stderr, "### RTRACE %s wptr=%u of %u\n", ((st >> 15) & 1u) ? "FROZEN" : "RUNNING(!)", wptr, RT_SLOTS);
+  fprintf(stderr, "###  idx       pc   target     data op ldst f,ds,ind,br,tk,vd,st  gap exec pdst srcA(p/a)\n");
+  for(uint32_t i = 0; i < RT_SLOTS; i++) {
+    const uint32_t e = (wptr + i) & (RT_SLOTS - 1u);
+    const uint32_t pair = e >> 1, bank = e & 1u;
+    uint32_t w[6];
+    for(uint32_t k = 0; k < 6; k++) {
+      g_d->write32(REG_RT_INDEX, ((k & 3u) << 15) | ((k >> 2) << 18) | (pair << 1) | bank);
+      w[k] = g_d->read32(REG_RT_DATA);
+    }
+    if((w[0] == 0xffffffffu) and ((w[3] & 0xffu) == 0xffu)) {
+      continue;   /* the odd bank's filler on a single-retire cycle */
+    }
+    const uint32_t fl = w[3];
+    fprintf(stderr, "### RT %4u: %08x %08x %08x %02x %2u   %u%u%u%u%u%u%u  %4u %4u %4u %4u/r%u\n",
+	    i, w[0], w[1], w[2], fl & 0xffu, (fl >> 8) & 0x1fu,
+	    (fl >> 13) & 1u, (fl >> 14) & 1u, (fl >> 15) & 1u, (fl >> 16) & 1u,
+	    (fl >> 17) & 1u, (fl >> 18) & 1u, (fl >> 19) & 1u,
+	    w[4] & 0xffu, (w[4] >> 8) & 0xffu, (w[4] >> 16) & 0x7fu, (w[4] >> 23) & 0x7fu,
+	    ((w[4] >> 30) & 3u) | ((w[5] & 7u) << 2));
+  }
+  fprintf(stderr, "### RTRACE END\n");
+}
+
 int main(int argc, char *argv[]) {
-  std::string kernel, mac_rom, cdr, hd, input, fbdump, display;
+  std::string kernel, mac_rom, cdr, hd, input, fbdump, display, bp_fault;
+  uint32_t mouse_snoop_ms = MOUSE_SNOOP_NS / 1000000;
   uint64_t control = 0xa0050000ULL;   /* the BD address of the axi_is_the_worst slave (Kodiak's) */
   try {
     po::options_description desc("Options");
@@ -349,6 +387,8 @@ int main(int argc, char *argv[]) {
       ("input", po::value<std::string>(&input), "--mac: a script of mouse/keyboard input (as ppc_iss --input)")
       ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
       ("display", po::value<std::string>(&display), "--mac: the screen, keyboard and mouse on this X display (kansas_vnc.sh)")
+      ("mouse-snoop-ms", po::value<uint32_t>(&mouse_snoop_ms), "--display/--input: snoop RawMouse's line every N ms (default 5); larger = fewer snoops, a laggier cursor")
+      ("bp-fault", po::value<std::string>(&bp_fault), "freeze on a fault at this pc (hex) and dump the retire ring at exit (trace bits only)")
       ("control", po::value<uint64_t>(&control), "physical address of the S00_AXI registers")
       ;
     po::variables_map vm;
@@ -417,6 +457,7 @@ int main(int argc, char *argv[]) {
     }
     g_mac->use_vram(dram + VRAM_DDR);
     g_steer = not display.empty() or not input.empty();
+    g_mouse_snoop_ns = static_cast<uint64_t>(mouse_snoop_ms) * 1000000;
     g_mac->dma_wr_hook = dma_wr;
     g_mac->dma_rd_ready_hook = dma_rd_ready;
     if(not display.empty() and not x_display_start(display, g_mac, phys_addr + VRAM_DDR)) {
@@ -471,9 +512,14 @@ int main(int argc, char *argv[]) {
     fprintf(stderr, "kansas_arm: the core is not ready after reset (status 0x%08x)\n", g_d->read32(REG_STATUS));
     return 1;
   }
-  g_d->write32(REG_CONTROL, CTRL_RESUME);
+  uint32_t bp_ctl = 0;
+  if(not bp_fault.empty()) {
+    g_d->write32(REG_BP_PC, static_cast<uint32_t>(std::stoul(bp_fault, nullptr, 16)));
+    bp_ctl = CTRL_BP_ENABLE | CTRL_BP_FAULT_ONLY;
+  }
+  g_d->write32(REG_CONTROL, CTRL_RESUME | bp_ctl);
   usleep(1000);
-  g_d->write32(REG_CONTROL, 0);
+  g_d->write32(REG_CONTROL, bp_ctl);
   printf("kansas_arm: running: status 0x%08x, %u insns, last pc 0x%08x\n",
 	 g_d->read32(REG_STATUS), g_d->read32(REG_INSNS), g_d->read32(REG_LAST_PC));
   fflush(stdout);
@@ -512,6 +558,10 @@ int main(int argc, char *argv[]) {
 	 cycles ? static_cast<double>(insns) / cycles : 0.0, g_d->read32(REG_LAST_PC));
   if(g_sysb.halted) {
     printf("kansas_arm: exit(%d)\n", g_sysb.exit_code);
+  }
+  if(bp_ctl != 0) {
+    printf("kansas_arm: debug status 0x%08x (dbg_frozen = bits [10:8])\n", g_d->read32(0x26));
+    dump_rtrace();
   }
   printf("kansas_arm: %llu records (%llu stores, %llu reads, %llu bad), %llu loads NACKed\n",
 	 static_cast<unsigned long long>(win.cons), static_cast<unsigned long long>(win.stores),
