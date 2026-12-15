@@ -373,7 +373,7 @@ static void dump_rtrace() {
 }
 
 int main(int argc, char *argv[]) {
-  std::string kernel, mac_rom, cdr, hd, input, fbdump, display, bp_fault;
+  std::string kernel, mac_rom, cdr, hd, nvram, input, fbdump, display, bp_fault;
   uint32_t mouse_snoop_ms = MOUSE_SNOOP_NS / 1000000;
   uint64_t control = 0xa0050000ULL;   /* the BD address of the axi_is_the_worst slave (Kodiak's) */
   try {
@@ -384,6 +384,7 @@ int main(int argc, char *argv[]) {
       ("mac", po::value<std::string>(&mac_rom), "the Mac: boot this 4MB Old World ROM (the 8600's)")
       ("cdr", po::value<std::string>(&cdr), "--mac: a CD-ROM image (external SCSI ID 3)")
       ("hd", po::value<std::string>(&hd), "--mac: a hard disk image, written in place (external SCSI ID 0)")
+      ("nvram", po::value<std::string>(&nvram), "--mac: the 8KB NVRAM image: read at start if it exists, written at exit (as ppc_iss --nvram)")
       ("input", po::value<std::string>(&input), "--mac: a script of mouse/keyboard input (as ppc_iss --input)")
       ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
       ("display", po::value<std::string>(&display), "--mac: the screen, keyboard and mouse on this X display (kansas_vnc.sh)")
@@ -449,6 +450,10 @@ int main(int argc, char *argv[]) {
     }
     if(not hd.empty() and not g_mac->attach_hd(hd)) {
       fprintf(stderr, "kansas_arm: cannot open hard disk image %s\n", hd.c_str());
+      return 1;
+    }
+    if(not nvram.empty() and not g_mac->nvram_open(nvram)) {
+      fprintf(stderr, "kansas_arm: %s is not an 8KB NVRAM image\n", nvram.c_str());
       return 1;
     }
     if(not input.empty() and not g_mac->input_open(input)) {
@@ -535,7 +540,7 @@ int main(int argc, char *argv[]) {
   signal(SIGINT, on_int);
   setvbuf(stdout, nullptr, _IONBF, 0);
   const uint64_t t0 = mono_ns();
-  while(not g_stop and not g_sysb.halted) {
+  while(not g_stop and not g_sysb.halted and not (g_mac and g_mac->power_request)) {
     if(g_mac) {
       mac_tick(t0);
     }
@@ -574,6 +579,7 @@ int main(int argc, char *argv[]) {
     if(not fbdump.empty()) {
       g_mac->fb_dump(fbdump.c_str());
     }
+    g_mac->nvram_save();
   }
   return g_sysb.halted ? g_sysb.exit_code : 0;
 }
