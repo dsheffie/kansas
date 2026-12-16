@@ -146,6 +146,21 @@ static void snoop_line(uint32_t line) {
   ++g_snoops;
 }
 
+/* --dumpram's snoop, from the top of the main loop (no record in service): as
+ * snoop_line, but it also serves the ring while it waits -- a load the core
+ * retries after its NACK is held until the ring moves past the NACKed record */
+static void dump_snoop_line(uint32_t line) {
+  win_wmb();
+  g_d->write32(REG_SNOOP_LINE, line >> 4);
+  g_d->write32(REG_SNOOP_SEQ, ++g_snoop_seq);
+  while(g_d->read32(REG_SNOOP_DONE) != g_snoop_seq) {
+    win_nack_held(&g_win, g_d->read32(REG_WIN_HELD));
+    win_service_one(&g_win);
+  }
+  win_rmb();
+  ++g_snoops;
+}
+
 /* the board's DMA (top.cc's kansas_dma_wr / kansas_dma_rd_ready): a line with
  * no bytes is an outbound read's snoop */
 struct dma_line_t {
@@ -373,7 +388,7 @@ static void dump_rtrace() {
 }
 
 int main(int argc, char *argv[]) {
-  std::string kernel, mac_rom, cdr, hd, nvram, input, fbdump, display, bp_fault;
+  std::string kernel, mac_rom, cdr, hd, nvram, input, fbdump, display, bp_fault, dumpram;
   uint32_t mouse_snoop_ms = MOUSE_SNOOP_NS / 1000000;
   uint64_t control = 0xa0050000ULL;   /* the BD address of the axi_is_the_worst slave (Kodiak's) */
   try {
@@ -387,6 +402,7 @@ int main(int argc, char *argv[]) {
       ("nvram", po::value<std::string>(&nvram), "--mac: the 8KB NVRAM image: read at start if it exists, written at exit (as ppc_iss --nvram)")
       ("input", po::value<std::string>(&input), "--mac: a script of mouse/keyboard input (as ppc_iss --input)")
       ("fbdump", po::value<std::string>(&fbdump), "--mac: at exit, write the screen as a PPM")
+      ("dumpram", po::value<std::string>(&dumpram), "--mac: at exit, snoop every line out of the core's caches and write the guest RAM (RAM_SIZE bytes from pa 0) to this file")
       ("display", po::value<std::string>(&display), "--mac: the screen, keyboard and mouse on this X display (kansas_vnc.sh)")
       ("mouse-snoop-ms", po::value<uint32_t>(&mouse_snoop_ms), "--display/--input: snoop RawMouse's line every N ms (default 5); larger = fewer snoops, a laggier cursor")
       ("bp-fault", po::value<std::string>(&bp_fault), "freeze on a fault at this pc (hex) and dump the retire ring at exit (trace bits only)")
@@ -440,6 +456,12 @@ int main(int argc, char *argv[]) {
     g_s = new state_t(*sm);
     g_mac = new mac_board_t(g_s);
     g_mac->ram_size = RAM_SIZE;   /* the SoC's (machine.vh PPC_RAM_TOP), as kansas_core --mac */
+    /* both ESCC ports to stdout (as ppc_iss): A is Open Firmware's ttya, B
+     * AIX's console */
+    g_mac->serial_out = [](int ch, uint8_t v) {
+      (void)ch;
+      fputc(v, stdout);
+    };
     if(not g_mac->load_rom(mac_rom)) {
       fprintf(stderr, "kansas_arm: %s is not a 4MB ROM image\n", mac_rom.c_str());
       return 1;
@@ -540,7 +562,22 @@ int main(int argc, char *argv[]) {
   signal(SIGINT, on_int);
   setvbuf(stdout, nullptr, _IONBF, 0);
   const uint64_t t0 = mono_ns();
-  while(not g_stop and not g_sysb.halted and not (g_mac and g_mac->power_request)) {
+  /* --dumpram: on ^C keep serving records (a snoop waits on the core's held
+   * load, which only the live loop retires) and snoop guest RAM a chunk at a
+   * time; exit once every line has been snooped */
+  uint32_t dump_line = 0;
+  while(not g_sysb.halted and not (g_mac and g_mac->power_request)) {
+    if(g_stop) {
+      if(dumpram.empty() or (dump_line >= RAM_SIZE)) {
+	break;
+      }
+      for(uint32_t k = 0; (k < 1024) and (dump_line < RAM_SIZE); k++, dump_line += 16) {
+	dump_snoop_line(dump_line);
+      }
+      if((dump_line & 0xffffffu) == 0) {
+	fprintf(stderr, "kansas_arm: dumpram snooped 0x%08x\n", dump_line);
+      }
+    }
     if(g_mac) {
       mac_tick(t0);
     }
@@ -578,6 +615,19 @@ int main(int argc, char *argv[]) {
     g_mac->report();
     if(not fbdump.empty()) {
       g_mac->fb_dump(fbdump.c_str());
+    }
+    if(not dumpram.empty()) {
+      /* every line was snooped (WBINV) out of the core's caches in the loop
+       * above, so DRAM is current */
+      FILE *fp = fopen(dumpram.c_str(), "wb");
+      if(fp == nullptr) {
+	perror(dumpram.c_str());
+      }
+      else {
+	fwrite(g_s->mem.mem, 1, RAM_SIZE, fp);
+	fclose(fp);
+	printf("kansas_arm: wrote %s (0x%x bytes of guest RAM)\n", dumpram.c_str(), RAM_SIZE);
+      }
     }
     g_mac->nvram_save();
   }
