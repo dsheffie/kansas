@@ -54,6 +54,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <deque>
+#include <map>
 #include <set>
 #include <boost/program_options.hpp>
 #include "driver.hh"
@@ -204,12 +205,80 @@ static void dma_wr(uint32_t a, uint8_t v) {
 }
 /* land the queued DMA: never while a record is being served (its load may
  * hold the core, and only after its answer may the core see the data) */
+/* --dma-check: each inbound line is snooped again DMA_CHECK_NS after it
+ * landed and compared with what the DMA wrote.  Bytes back at their pre-DMA
+ * values are a copy the snoops missed (a stale dirty line written back over
+ * the DMA): reported.  Other differences are the guest's own stores: counted.
+ * A line DMA'd again before its check is checked only for the later write. */
+struct dma_chk_t {
+  uint32_t line = 0;
+  uint16_t mask = 0;
+  uint8_t old[16] = {0}, data[16] = {0};
+  uint64_t t = 0, seq = 0;
+};
+static const uint64_t DMA_CHECK_NS = 20000000;
+static bool g_dma_check = false;
+static std::deque<dma_chk_t> g_dma_chk;
+static std::map<uint32_t, uint64_t> g_dma_chk_last;   /* line -> its latest seq */
+static uint64_t g_dma_chk_seq = 0, g_dma_chk_n = 0, g_dma_chk_stale = 0, g_dma_chk_changed = 0;
+static void dma_check(uint64_t now) {
+  while(not g_dma_chk.empty() and (now - g_dma_chk.front().t >= DMA_CHECK_NS)) {
+    const dma_chk_t &c = g_dma_chk.front();
+    auto it = g_dma_chk_last.find(c.line);
+    if(it->second == c.seq) {
+      g_dma_chk_last.erase(it);
+      snoop_line(c.line);
+      const uint8_t *p = g_s->mem.mem + c.line;
+      int n_old = 0, n_other = 0;
+      for(uint32_t k = 0; k < 16; k++) {
+	if(((c.mask >> k) & 1) and (p[k] != c.data[k])) {
+	  if(p[k] == c.old[k]) {
+	    n_old++;
+	  }
+	  else {
+	    n_other++;
+	  }
+	}
+      }
+      g_dma_chk_n++;
+      if((n_old != 0) and (n_other == 0)) {
+	/* one line each, uncapped: runs are compared line by line (a revert in
+	 * every run is the guest's own buffer reuse) */
+	g_dma_chk_stale++;
+	fprintf(stderr, "DMACHK %08x %llu ", c.line, static_cast<unsigned long long>((now - c.t) / 1000000));
+	for(const uint8_t *v : {c.old, c.data, p}) {
+	  for(uint32_t k = 0; k < 16; k++) {
+	    fprintf(stderr, "%02x", v[k]);
+	  }
+	  fprintf(stderr, " ");
+	}
+	fprintf(stderr, "\n");
+      }
+      else if((n_old != 0) or (n_other != 0)) {
+	g_dma_chk_changed++;
+      }
+    }
+    g_dma_chk.pop_front();
+  }
+}
+
 static void dma_drain() {
   while(not g_dma_lines.empty()) {
     const dma_line_t &l = g_dma_lines.front();
     snoop_line(l.line);
     if(l.mask != 0) {
       uint8_t *p = g_s->mem.mem + l.line;
+      if(g_dma_check) {
+	dma_chk_t c;
+	c.line = l.line;
+	c.mask = l.mask;
+	memcpy(c.old, p, 16);
+	memcpy(c.data, l.data, 16);
+	c.t = mono_ns();
+	c.seq = ++g_dma_chk_seq;
+	g_dma_chk_last[c.line] = c.seq;
+	g_dma_chk.push_back(c);
+      }
       for(uint32_t k = 0; k < 16; k++) {
 	if((l.mask >> k) & 1) {
 	  p[k] = l.data[k];
@@ -342,6 +411,9 @@ static void mac_tick(uint64_t t0) {
     next_mouse = g_s->icnt + (g_mouse_snoop_ns >> 4);
   }
   dma_drain();
+  if(g_dma_check) {
+    dma_check(mono_ns());
+  }
   const uint32_t ni = g_s->ext_int ? 1 : 0, nb = g_mac->soc_vram_base(), nw = g_mac->soc_vram_wide() ? 1 : 0;
   if(ni != irq) {
     g_d->write32(REG_EXT_IRQ, ni);
@@ -390,6 +462,7 @@ static void dump_rtrace() {
 int main(int argc, char *argv[]) {
   std::string kernel, mac_rom, cdr, hd, nvram, input, fbdump, display, bp_fault, dumpram;
   uint32_t mouse_snoop_ms = MOUSE_SNOOP_NS / 1000000;
+  bool mouse_rel = false;
   uint64_t control = 0xa0050000ULL;   /* the BD address of the axi_is_the_worst slave (Kodiak's) */
   try {
     po::options_description desc("Options");
@@ -405,6 +478,8 @@ int main(int argc, char *argv[]) {
       ("dumpram", po::value<std::string>(&dumpram), "--mac: at exit, snoop every line out of the core's caches and write the guest RAM (RAM_SIZE bytes from pa 0) to this file")
       ("display", po::value<std::string>(&display), "--mac: the screen, keyboard and mouse on this X display (kansas_vnc.sh)")
       ("mouse-snoop-ms", po::value<uint32_t>(&mouse_snoop_ms), "--display/--input: snoop RawMouse's line every N ms (default 5); larger = fewer snoops, a laggier cursor")
+      ("mouse-rel", po::bool_switch(&mouse_rel), "--display: send the pointer's motion as ADB moves, open loop (a guest without the Mac OS RawMouse global, e.g. Rhapsody)")
+      ("dma-check", po::bool_switch(&g_dma_check), "--mac: snoop each inbound DMA line again 20 ms after it landed; report lines whose bytes went back to their pre-DMA values (a stale copy written back)")
       ("bp-fault", po::value<std::string>(&bp_fault), "freeze on a fault at this pc (hex) and dump the retire ring at exit (trace bits only)")
       ("control", po::value<uint64_t>(&control), "physical address of the S00_AXI registers")
       ;
@@ -483,7 +558,8 @@ int main(int argc, char *argv[]) {
       return 1;
     }
     g_mac->use_vram(dram + VRAM_DDR);
-    g_steer = not display.empty() or not input.empty();
+    g_steer = (not display.empty() or not input.empty()) and not mouse_rel;
+    g_mac->host_mouse_rel(mouse_rel);
     g_mouse_snoop_ns = static_cast<uint64_t>(mouse_snoop_ms) * 1000000;
     g_mac->dma_wr_hook = dma_wr;
     g_mac->dma_rd_ready_hook = dma_rd_ready;
@@ -612,6 +688,11 @@ int main(int argc, char *argv[]) {
   if(g_mac) {
     printf("kansas_arm: %llu line snoops (%llu for outbound DMA)\n", static_cast<unsigned long long>(g_snoops),
 	   static_cast<unsigned long long>(g_out_snoops));
+    if(g_dma_check) {
+      printf("kansas_arm: dma-check: %llu lines checked, %llu reverted to pre-DMA data, %llu changed by the guest\n",
+	     static_cast<unsigned long long>(g_dma_chk_n), static_cast<unsigned long long>(g_dma_chk_stale),
+	     static_cast<unsigned long long>(g_dma_chk_changed));
+    }
     g_mac->report();
     if(not fbdump.empty()) {
       g_mac->fb_dump(fbdump.c_str());
