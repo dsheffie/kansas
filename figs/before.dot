@@ -1,0 +1,38 @@
+digraph before {
+  rankdir=LR; compound=true; newrank=true;
+  graph [fontname="Helvetica", fontsize=13, labelloc=t, label="Kansas today: every Mac device, DMA included, is the C++ board model on the ARM", pad=0.3, nodesep=0.35, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#f2f2f2", color="#555555", fontname="Helvetica", fontsize=11];
+  edge [fontname="Helvetica", fontsize=9, color="#555555"];
+
+  subgraph cluster_pl { label="Zynq PL  (kansas_soc)"; style="rounded"; color="#888888"; fontsize=12;
+    core [label="core_l1d_l1i\nsomerset core, L1I/L1D,\ninclusive L2"];
+    dec  [label="PA decode"];
+    win  [label="arm_window\n16B record per access\n(stores posted, loads held)"];
+    snp  [label="arm_snoop\nWBINV one line\non ARM doorbell"];
+    irq  [label="ext_irq"];
+  }
+  subgraph cluster_ps { label="Zynq PS  (ARM, kansas_arm)"; style="rounded"; color="#888888"; fontsize=12;
+    svc  [label="win_service_one\none record per MMIO access\n1-2 us each (~17 us w/ SCSI_DBG)"];
+    board [label="mac_board_t (C++)\nGrand Central int ctl\nDBDMA x6  (mac_dbdma.cc)\n53C94 / MESH  (mac_scsi.cc)\nMACE, ESCC, Cuda, SWIM3, AWACS"];
+    dmaq [label="DMA queue\ndma_wr / dma_rd_ready\ng_out_pending / g_out_clean\n1 us retry timer", fillcolor="#fde2e2", color="#b03030"];
+    imgs [label="disk / CD images"];
+  }
+  subgraph cluster_ddr { label="DDR"; style="rounded"; color="#888888"; fontsize=12;
+    ram [label="guest RAM / ROM / VRAM"];
+    stg [label="window staging"];
+  }
+
+  core -> dec [label="c_req (16B lines)"];
+  dec -> ram [label="RAM/ROM/VRAM\nlane 0"];
+  dec -> win [label="all other PAs\n(GC, Curio, MESH, ...)"];
+  win -> stg [label="lane 1"];
+  stg -> svc [style=dashed];
+  svc -> board;
+  board -> dmaq;
+  board -> imgs [dir=both];
+  dmaq -> ram [label="ARM writes guest\nRAM directly", color="#b03030", fontcolor="#b03030"];
+  dmaq -> snp [label="snoop doorbell\nper 16B line", color="#b03030", fontcolor="#b03030"];
+  snp -> core [label="L2 snoop port"];
+  board -> irq [label="GC output,\ncopied every mac_tick", style=dashed];
+  irq -> core;
+}

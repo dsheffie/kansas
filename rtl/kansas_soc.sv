@@ -23,6 +23,11 @@
 //   everything else               the ARM window (arm_window.sv): a 16-byte
 //                                   record per access in the staging ring,
 //                                   stores posted, loads held for the answer
+// Curio's DBDMA channel is RTL too (dbdma_engine.sv), a second master on lane 0,
+// run by the ARM: its registers stay window accesses, so they keep their order
+// with the 53C94's (the L2 holds an uncached store until it is answered and
+// takes no snoop meanwhile, so a store held for that order could deadlock the
+// engine's own snoops).
 // The window's staging writes are lane 1.  The board model returns all ones
 // for an unmapped access, so there is no bus error; a load the ARM NACKs (to
 // snoop the caches for a DMA) is answered retry and re-issued by the L2.  The ARM
@@ -158,6 +163,17 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
 		win_pend,
 		win_pend_seq,
 		vram_base,
+		dma_cmd_data,
+		dma_cmd,
+		dma_stat0,
+		dma_stat1,
+		dma_stat2,
+		dma_stat3,
+		dma_stat4,
+		dma_stat5,
+`ifdef VERILATOR
+		mem_req_dma,
+`endif
 		vram_wide
 		);
    /* ---- core_l1d_l1i's ports, passed through (but its memory bus) ---- */
@@ -289,6 +305,18 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    /* ---- the frame buffer decode, set by the ARM from the board model ---- */
    input logic [31:0] 	 vram_base;
    input logic 		 vram_wide;
+   /* ---- Curio's DBDMA channel (dbdma_engine.sv), run by the ARM ---- */
+   input logic [31:0] 	 dma_cmd_data;
+   input logic [31:0] 	 dma_cmd;
+   output logic [31:0] 	 dma_stat0;
+   output logic [31:0] 	 dma_stat1;
+   output logic [31:0] 	 dma_stat2;
+   output logic [31:0] 	 dma_stat3;
+   output logic [31:0] 	 dma_stat4;
+   output logic [31:0] 	 dma_stat5;
+`ifdef VERILATOR
+   output logic 	 mem_req_dma;        /* lane 0's access is the DBDMA engine's */
+`endif
 
    /* the core's memory bus */
    wire 		 c_req_valid;
@@ -300,6 +328,12 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    wire 		 c_rsp_valid;
    wire 		 c_rsp_retry;
    wire [127:0] 	 c_rsp_load_data;
+   /* the core's snoop port (snoop_arb.sv) */
+   wire 		 c_snoop_req_valid;
+   wire [`PA_WIDTH-1:0]  c_snoop_req_addr;
+   wire 		 c_snoop_req_ack;
+   wire 		 c_snoop_req_wbinv;
+   wire 		 c_snoop_done;
 
    core_l1d_l1i core (
 		.clk(clk),
@@ -387,11 +421,11 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
 		.dma_inval_req(dma_inval_req),
 		.dma_inval_addr(dma_inval_addr),
 		.dma_inval_ack(dma_inval_ack),
-		.snoop_req_valid(snoop_req_valid),
-		.snoop_req_addr(snoop_req_addr),
-		.snoop_req_ack(snoop_req_ack),
-		.snoop_req_wbinv(snoop_req_wbinv),
-		.snoop_done(snoop_done),
+		.snoop_req_valid(c_snoop_req_valid),
+		.snoop_req_addr(c_snoop_req_addr),
+		.snoop_req_ack(c_snoop_req_ack),
+		.snoop_req_wbinv(c_snoop_req_wbinv),
+		.snoop_done(c_snoop_done),
 		.dbg_head_pc(dbg_head_pc),
 		.dbg_head_status(dbg_head_status),
 		.dbg_head_fetch_cycle(dbg_head_fetch_cycle),
@@ -471,13 +505,124 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
 	  end
      end // always_ff
 
-   assign mem_req_valid = c_req_valid & w_is_mem & !w_rom_st;
-   assign mem_req_addr = w_is_ram ? c_req_addr[31:0] :
-			 w_is_rom ? (ROM_DDR | {10'd0, c_req_addr[21:0]}) :
-			 (VRAM_DDR | {10'd0, w_vram_ddr});
-   assign mem_req_store_data = c_req_store_data;
-   assign mem_req_opcode = c_req_opcode;
-   assign mem_req_mask = c_req_mask;
+   wire w_c_mem_valid = c_req_valid & w_is_mem & !w_rom_st;
+   wire [31:0] w_c_mem_addr = w_is_ram ? c_req_addr[31:0] :
+	       w_is_rom ? (ROM_DDR | {10'd0, c_req_addr[21:0]}) :
+	       (VRAM_DDR | {10'd0, w_vram_ddr});
+
+   // =====================================================================
+   //  Curio's DBDMA channel: the engine's accesses are made coherent by
+   //  dma_snoop_shim (Henry's) and share lane 0 with the core, 3 turns to 1
+   //  in the core's favor.  Its addresses are DDR offsets already.
+   // =====================================================================
+   wire w_e_req_valid, w_e_rsp_valid;
+   wire [`PA_WIDTH-1:0] w_e_req_addr;
+   wire [4:0] w_e_req_opcode;
+   wire [127:0] w_e_req_store_data;
+   wire [15:0] w_e_req_mask;
+   wire [511:0] w_e_rsp_load_data;
+   wire w_d_req_valid;
+   wire [`PA_WIDTH-1:0] w_d_req_addr;
+   wire [4:0] w_d_req_opcode;
+   wire [127:0] w_d_req_store_data;
+   wire [15:0] w_d_req_mask;
+   wire w_dsnp_req_valid, w_dsnp_req_ack, w_dsnp_req_wbinv, w_dsnp_done;
+   wire [`PA_WIDTH-1:0] w_dsnp_req_addr;
+   wire w_c_mem_rsp, w_d_mem_rsp;
+   wire [`PA_WIDTH-1:0] w_l0_addr;
+
+   dbdma_engine #(.ROM_DDR(ROM_DDR)) u_dbdma
+     (
+      .clk(clk),
+      .reset(reset),
+      .cmd_data(dma_cmd_data),
+      .cmd(dma_cmd),
+      .stat0(dma_stat0),
+      .stat1(dma_stat1),
+      .stat2(dma_stat2),
+      .stat3(dma_stat3),
+      .stat4(dma_stat4),
+      .stat5(dma_stat5),
+      .mem_req_valid(w_e_req_valid),
+      .mem_req_addr(w_e_req_addr),
+      .mem_req_opcode(w_e_req_opcode),
+      .mem_req_store_data(w_e_req_store_data),
+      .mem_req_mask(w_e_req_mask),
+      .mem_rsp_valid(w_e_rsp_valid),
+      .mem_rsp_load_data(w_e_rsp_load_data[127:0])
+      );
+
+   dma_snoop_shim u_dma_shim
+     (
+      .clk(clk),
+      .reset(reset),
+      .up_req_valid(w_e_req_valid),
+      .up_req_addr(w_e_req_addr),
+      .up_req_opcode(w_e_req_opcode),
+      .up_req_store_data(w_e_req_store_data),
+      .up_req_mask(w_e_req_mask),
+      .up_rsp_valid(w_e_rsp_valid),
+      .up_rsp_load_data(w_e_rsp_load_data),
+      .dn_req_valid(w_d_req_valid),
+      .dn_req_addr(w_d_req_addr),
+      .dn_req_opcode(w_d_req_opcode),
+      .dn_req_store_data(w_d_req_store_data),
+      .dn_req_mask(w_d_req_mask),
+      .dn_rsp_valid(w_d_mem_rsp),
+      .dn_rsp_load_data({384'd0, mem_rsp_load_data}),
+      .snp_req_valid(w_dsnp_req_valid),
+      .snp_req_addr(w_dsnp_req_addr),
+      .snp_req_wbinv(w_dsnp_req_wbinv),
+      .snp_req_ack(w_dsnp_req_ack),
+      .snp_done(w_dsnp_done)
+      );
+
+   snoop_arb u_snoop_arb
+     (
+      .clk(clk),
+      .reset(reset),
+      .a_req_valid(snoop_req_valid),
+      .a_req_addr(snoop_req_addr),
+      .a_req_wbinv(snoop_req_wbinv),
+      .a_req_ack(snoop_req_ack),
+      .a_done(snoop_done),
+      .b_req_valid(w_dsnp_req_valid),
+      .b_req_addr(w_dsnp_req_addr),
+      .b_req_wbinv(w_dsnp_req_wbinv),
+      .b_req_ack(w_dsnp_req_ack),
+      .b_done(w_dsnp_done),
+      .snp_req_valid(c_snoop_req_valid),
+      .snp_req_addr(c_snoop_req_addr),
+      .snp_req_wbinv(c_snoop_req_wbinv),
+      .snp_req_ack(c_snoop_req_ack),
+      .snp_done(c_snoop_done)
+      );
+
+   mem_arbiter u_mem_arb
+     (
+      .clk(clk),
+      .reset(reset),
+      .m_req_valid({w_d_req_valid, w_c_mem_valid}),
+      .m_req_addr({w_d_req_addr, {{(`PA_WIDTH - 32){1'b0}}, w_c_mem_addr}}),
+      .m_req_store_data({w_d_req_store_data, c_req_store_data}),
+      .m_req_opcode({w_d_req_opcode, c_req_opcode}),
+      .m_req_mask({w_d_req_mask, c_req_mask}),
+      .m_rsp_valid({w_d_mem_rsp, w_c_mem_rsp}),
+      .m_rsp_load_data(),
+      .m_rsp_bad(),
+      .mem_req_valid(mem_req_valid),
+      .mem_req_addr(w_l0_addr),
+      .mem_req_store_data(mem_req_store_data),
+      .mem_req_opcode(mem_req_opcode),
+      .mem_req_mask(mem_req_mask),
+      .mem_rsp_valid(mem_rsp_valid),
+      .mem_rsp_load_data(mem_rsp_load_data),
+      .mem_rsp_bad(1'b0)
+      );
+   assign mem_req_addr = w_l0_addr[31:0];
+`ifdef VERILATOR
+   assign mem_req_dma = w_d_mem_rsp;
+`endif
 
    // =====================================================================
    //  The ARM window: one access at a time.  done ends it (a posted store
@@ -544,7 +689,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
 	  end
      end // always_ff
 
-   assign c_rsp_valid = mem_rsp_valid | w_win_done | r_drop_done;
+   assign c_rsp_valid = w_c_mem_rsp | w_win_done | r_drop_done;
    /* a NACKed window load (arm_window.sv): the L2 re-issues it */
    assign c_rsp_retry = w_win_done & w_win_retry;
    assign c_rsp_load_data = w_win_done ? w_win_rdata : mem_rsp_load_data;

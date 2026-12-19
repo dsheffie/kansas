@@ -14,7 +14,7 @@ UNAME_S = $(shell uname -s)
 SOM = ../somerset
 RTL = ../rtl
 
-OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_control.o mac_swim3.o mac_escc.o fp_iss.o disassemble.o helper.o sparse_mem.o
+OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_control.o mac_swim3.o mac_mace.o mac_escc.o fp_iss.o disassemble.o helper.o sparse_mem.o
 
 SV_SRC = $(wildcard $(RTL)/*.sv) $(wildcard $(SOM)/*.sv) $(wildcard $(SOM)/*.vh)
 
@@ -68,7 +68,7 @@ endif
 
 .PHONY : all clean
 
-all: kansas_core
+all: kansas_core dbdma_tb
 
 $(SF_LIB):
 	$(MAKE) -C $(SF_BUILD)
@@ -95,7 +95,17 @@ obj_kansas/Vcore_l1d_l1i__ALL.a : $(SV_SRC) ../sv2v_defines
 	$(VERILATOR) -cc $(RTL)/kansas_soc.sv -y $(RTL) -y $(SOM) +incdir+$(SOM) --top-module kansas_soc --prefix Vcore_l1d_l1i --Mdir obj_kansas +define+KANSAS_SOC +define+PIPETRACE +define+ENABLE_TLB_MIRROR $(VFLAGS_EXTRA)
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_kansas -f Vcore_l1d_l1i.mk
 
--include $(OBJ:.o=.d)
+# dbdma_tb: dbdma_engine.sv against the reference engine, mac_dbdma.cc (random)
+TB_OBJ = interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_control.o mac_swim3.o mac_mace.o mac_escc.o fp_iss.o disassemble.o loadelf.o helper.o sparse_mem.o verilated.o
+
+obj_dbdma/Vdbdma_engine__ALL.a : $(RTL)/dbdma_engine.sv $(SOM)/machine.vh
+	$(VERILATOR) -cc $< +incdir+$(SOM) --top-module dbdma_engine --Mdir obj_dbdma
+	$(MAKE) OPT_FAST="-O3 -flto" -C obj_dbdma -f Vdbdma_engine.mk
+
+dbdma_tb : dbdma_tb.cc $(SOM)/dbdma_rtl.hh $(TB_OBJ) obj_dbdma/Vdbdma_engine__ALL.a $(SF_LIB)
+	$(CXX) $(CXXFLAGS) -Iobj_dbdma $< $(TB_OBJ) obj_dbdma/Vdbdma_engine__ALL.a $(SF_LIB) $(LIBS) -o $@
+
+-include $(OBJ:.o=.d) $(TB_OBJ:.o=.d)
 
 clean:
-	rm -rf kansas_core $(OBJ) $(OBJ:.o=.d) obj_kansas
+	rm -rf kansas_core dbdma_tb $(OBJ) $(TB_OBJ) $(OBJ:.o=.d) $(TB_OBJ:.o=.d) obj_kansas obj_dbdma

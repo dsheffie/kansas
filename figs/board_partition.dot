@@ -1,0 +1,87 @@
+digraph board {
+  rankdir=TB; newrank=true; compound=true;
+  graph [fontname="Helvetica", fontsize=14, labelloc=t, pad=0.35, nodesep=0.3, ranksep=0.45,
+         label="Power Macintosh 8600 (TNT family) motherboard -> Kansas partitioning on the Ultra96-v2\n "];
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, penwidth=1.2];
+  edge [fontname="Helvetica", fontsize=9, color="#555555", arrowhead=none, penwidth=1.3];
+
+  /* RTL today: solid blue.  ARM C++ that stays: sand.  DDR: green.
+     Moving to RTL: white with a dashed blue border and the phase. */
+
+  subgraph cluster_cpu { label="CPU daughtercard"; style="rounded,dashed"; color="#888888"; fontsize=12;
+    cpu [label="PowerPC 604e\n-> somerset core (OoO, L1I/L1D)", fillcolor="#cfe0f3", color="#2b6cb0"];
+    l2  [label="L2 cache\n-> somerset inclusive L2", fillcolor="#cfe0f3", color="#2b6cb0"];
+  }
+  bus [label="60x bus  (-> core's 16-byte line bus + kansas_soc PA decode)", shape=box, style="filled", fillcolor="#cfe0f3", color="#2b6cb0", width=11, height=0.35, fontsize=11];
+
+  hh  [label="Hammerhead\nmemory controller, 0xf8000000\nRAM / ROM decode -> kansas_soc (RTL)\nits registers -> ARM model", fillcolor="#cfe0f3", color="#2b6cb0"];
+  dram [label="DRAM DIMMs\n-> DDR (256MB guest RAM)", fillcolor="#d8eed8", color="#3c8d3c"];
+  rom  [label="4MB ROM (Open Firmware + Toolbox)\n-> DDR image, read only", fillcolor="#d8eed8", color="#3c8d3c"];
+
+  bandit [label="Bandit\nPCI host bridge, 0xf2000000\n-> ARM model (config space)", fillcolor="#f6e7c8", color="#a07a2c"];
+  slots  [label="PCI slots x3\n(not modeled)", fillcolor="#ffffff", color="#999999", fontcolor="#777777"];
+
+  chaos   [label="Chaos\nvideo-bus bridge, 0xf0000000\n-> ARM model", fillcolor="#f6e7c8", color="#a07a2c"];
+  control [label="Control video controller\nregisters -> ARM model\nVRAM aperture decode -> RTL", fillcolor="#f6e7c8", color="#a07a2c"];
+  vram    [label="4MB VRAM\n-> DDR (plain memory)", fillcolor="#d8eed8", color="#3c8d3c"];
+  dac     [label="RaDACal DAC + monitor\n-> ARM: X display / VNC", fillcolor="#f6e7c8", color="#a07a2c"];
+
+  subgraph cluster_gc { label="Grand Central  (mac-io, 0xf3000000)"; style="rounded"; color="#555555"; fontsize=12;
+    gcic  [label="interrupt controller\nevents / mask / levels\n-> RTL (phase 2)", fillcolor="#ffffff", color="#2b6cb0", style="rounded,filled,dashed"];
+    dbdma [label="DBDMA channels\n0 Curio  -> RTL (phase 1)\n1 floppy, 2/3 enet, 8 audio, 0xa MESH\n-> RTL (phase 2)", fillcolor="#ffffff", color="#2b6cb0", style="rounded,filled,dashed", penwidth=2];
+    curio [label="Curio SCSI (53C94/96-class)\n-> RTL (phase 3)\ntoday: mac_scsi.cc on the ARM", fillcolor="#ffffff", color="#2b6cb0", style="rounded,filled,dashed", penwidth=2];
+    mesh  [label="MESH fast SCSI\n-> ARM model\n(later, if an OS needs it)", fillcolor="#f6e7c8", color="#a07a2c"];
+    mace  [label="MACE Ethernet\n+ address ROM\n-> ARM model", fillcolor="#f6e7c8", color="#a07a2c"];
+    escc  [label="ESCC\nserial A / B\n-> ARM model", fillcolor="#f6e7c8", color="#a07a2c"];
+    awacs [label="AWACS audio\n-> ARM model", fillcolor="#f6e7c8", color="#a07a2c"];
+    swim3 [label="SWIM3 floppy\n-> ARM model", fillcolor="#f6e7c8", color="#a07a2c"];
+    via   [label="VIA + Cuda\nADB, PRAM, RTC, power, I2C\n-> ARM model", fillcolor="#f6e7c8", color="#a07a2c"];
+    nvram [label="NVRAM (IOBus)\n-> ARM model + file", fillcolor="#f6e7c8", color="#a07a2c"];
+  }
+
+  disks [label="SCSI targets: hard disk + CD-ROM\n-> ARM: image files, sector staging\n(stays on the ARM in every phase)", fillcolor="#f6e7c8", color="#a07a2c"];
+  kbd   [label="ADB keyboard / mouse\n-> ARM: X input", fillcolor="#f6e7c8", color="#a07a2c"];
+
+  subgraph cluster_legend { label="Legend"; style="rounded"; color="#bbbbbb"; fontsize=11;
+    lg1 [label="RTL today (Zynq PL)", fillcolor="#cfe0f3", color="#2b6cb0", fontsize=10];
+    lg2 [label="DDR (memory, no logic)", fillcolor="#d8eed8", color="#3c8d3c", fontsize=10];
+    lg3 [label="C++ model on the ARM\n(via arm_window), stays", fillcolor="#f6e7c8", color="#a07a2c", fontsize=10];
+    lg4 [label="ARM today -> RTL\n(phase in the box)", fillcolor="#ffffff", color="#2b6cb0", style="rounded,filled,dashed", penwidth=2, fontsize=10];
+    lg1 -> lg2 -> lg3 -> lg4 [style=invis];
+  }
+
+  cpu -> l2;
+  l2 -> bus;
+  bus -> hh;
+  bus -> bandit;
+  bus -> chaos;
+  hh -> dram;
+  hh -> rom;
+  bandit -> slots [label="PCI bus 1"];
+  bandit -> gcic [lhead=cluster_gc, label="PCI dev 16"];
+  chaos -> control [label="dev 11"];
+  control -> vram;
+  control -> dac;
+  dbdma -> curio [style=dashed, label="DREQ"];
+  dbdma -> mesh [style=dashed];
+  dbdma -> mace [style=dashed];
+  dbdma -> awacs [style=dashed];
+  dbdma -> swim3 [style=dashed];
+  curio -> disks [label="external SCSI bus\n(Kansas puts the disk + CD here)"];
+  via -> kbd [label="ADB"];
+  dbdma -> dram [style=dotted, color="#2b6cb0", fontcolor="#2b6cb0", xlabel="DMA", constraint=false];
+  /* Grand Central's rows: DMA + interrupts, the DMA devices, the rest */
+  gcic -> mace [style=invis];
+  dbdma -> escc [style=invis];
+  mace -> escc [style=invis];
+  curio -> via [style=invis];
+  mesh -> nvram [style=invis];
+  { rank=same; curio; mesh; mace; awacs; swim3; }
+  { rank=same; escc; via; nvram; }
+  note [shape=note, style="filled", fillcolor="#fbfbfb", color="#999999", fontsize=10,
+        label="DMA path to guest RAM\ntoday: the ARM writes DDR, snooping the core's caches line by line\nphase 1+: the RTL DBDMA engine, through Henry's L2 snoop shim + mem arbiter"];
+  lg4 -> note [style=invis];
+
+  { rank=same; hh; bandit; chaos; }
+  { rank=same; gcic; dbdma; }
+}

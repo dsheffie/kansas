@@ -7,3 +7,5 @@ tb/build.log
 arm/kansas_arm
 arm/*.o
 arm/*.d
+tb/dbdma_tb
+tb/obj_dbdma/

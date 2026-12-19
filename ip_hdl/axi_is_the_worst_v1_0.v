@@ -675,7 +675,8 @@ module axi_is_the_worst_v1_0 #
     *   0x10000000  the 4 MB ROM image (kansas_soc ROM_DDR); for Linux, the
     *               ARM's reset stub at ROM_DDR + 0x300100 (pa 0xfff00100)
     *   0x18000000  Control's VRAM (kansas_soc VRAM_DDR)
-    *   0x1e000000  the window's staging region (prod at +0x60, the ring at +0x200000)
+    *   0x1e000000  the window's staging region (prod at +0x60, the ring at +0x200000;
+    *               the DBDMA engine's buffers: in at +0x800000, out at +0xc00000)
     *
     * Kodiak's S00 register map, with these meanings:
     *   write 0x04 (control)  : [0] reset, [1] resume, [17]-[22], [30], [31] Kodiak's debug bits
@@ -685,6 +686,8 @@ module axi_is_the_worst_v1_0 #
     *   write 0x0F / 0x0D     : arm_snoop line, then seq (read 0x30 : done seq)
     *   write 0x35 (storm_ctrl) : [0] vram_wide (Control's wide mode)
     *   write 0x36 (storm_base) : vram_base (Control's BAR 2; 0 = not yet set)
+    *   write 0x38 / 0x37     : Curio's DBDMA engine (dbdma_engine.sv): cmd_data, then cmd
+    *   read 0x22, 0x23, 0x38, 0x39, 0x3C, 0x3D : its stat0 .. stat5
     *   read 0x20 / 0x21      : window prod / {pend, pend_seq}
     *   read 0x2a / 0x2b      : cycle counter */
    wire [31:0] w_soc_mem_req_addr, w_soc_mem2_req_addr;
@@ -835,6 +838,14 @@ module axi_is_the_worst_v1_0 #
 		 .win_pend(w_gio_pend),
 		 .win_pend_seq(w_gio_pend_seq),
 		 .vram_base(w_storm_base),
+		 .dma_cmd_data(w_storm_sleep),
+		 .dma_cmd(w_storm_mask),
+		 .dma_stat0(w_vdma_stat0),
+		 .dma_stat1(w_vdma_stat1),
+		 .dma_stat2(w_scsi_dbg),
+		 .dma_stat3(w_enet_tx_req_seq),
+		 .dma_stat4(w_enet_tx_nbdp),
+		 .dma_stat5(w_enet_rx_arm_seq),
 		 .vram_wide(w_storm_ctrl[0])
 		 );
 
@@ -859,14 +870,8 @@ module axi_is_the_worst_v1_0 #
    assign w_putchar_fifo_rptr = 4'd0;
    assign w_ring_tx_cons = 32'd0;
    assign w_ring_rx_prod = 32'd0;
-   assign w_vdma_stat0 = 32'd0;
-   assign w_vdma_stat1 = 32'd0;
    assign w_ext_flush_stat = 32'd0;
    assign w_ext_flush_cycles = 32'd0;
-   assign w_scsi_dbg = 32'd0;
-   assign w_enet_tx_req_seq = 32'd0;
-   assign w_enet_tx_nbdp = 32'd0;
-   assign w_enet_rx_arm_seq = 32'd0;
    assign w_enet_rx_nbdp = 32'd0;
    assign w_op             = 7'd0;
    assign w_op2            = 7'd0;

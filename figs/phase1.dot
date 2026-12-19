@@ -1,0 +1,48 @@
+digraph phase1 {
+  rankdir=LR; compound=true; newrank=true;
+  graph [fontname="Helvetica", fontsize=13, labelloc=t, label="Phase 1: Grand Central DBDMA engine in RTL (Curio channel first)", pad=0.3, nodesep=0.35, ranksep=0.6];
+  node [shape=box, style="rounded,filled", fillcolor="#f2f2f2", color="#555555", fontname="Helvetica", fontsize=11];
+  edge [fontname="Helvetica", fontsize=9, color="#555555"];
+
+  subgraph cluster_pl { label="Zynq PL  (kansas_soc)"; style="rounded"; color="#888888"; fontsize=12;
+    core [label="core_l1d_l1i\ninclusive L2"];
+    dec  [label="PA decode"];
+    eng  [label="dbdma_engine  (NEW)\nchannel ctx: ctl/status, cmd_ptr,\nint/branch/wait select\nFETCH -> EXEC -> FINISH (status wb)\none command at a time, quiet between", fillcolor="#dbe9f7", color="#2b6cb0"];
+    shim [label="dma_snoop_shim  (Henry)\nPRE WBINV / FWD / POST DROP\ndone only after POST (D2)", fillcolor="#dbe9f7", color="#2b6cb0"];
+    arb  [label="mem_arbiter  (Henry)\ncore : DMA weighted RR", fillcolor="#dbe9f7", color="#2b6cb0"];
+    sarb [label="snoop arbiter (NEW)", fillcolor="#dbe9f7", color="#2b6cb0"];
+    snp  [label="arm_snoop"];
+    win  [label="arm_window"];
+    irq  [label="ext_irq"];
+  }
+  subgraph cluster_ps { label="Zynq PS  (ARM, kansas_arm)"; style="rounded"; color="#888888"; fontsize=12;
+    svc  [label="win_service_one\n(chip registers, non-DMA devices)"];
+    board [label="mac_board_t (C++)\nGC int ctl\n53C94 / MESH models\nother DBDMA channels (C++, for now)"];
+    dev  [label="channel device side\ndbdma_rtl.hh: commands, staging,\ndevice status bits, interrupt"];
+    imgs [label="disk / CD images"];
+  }
+  subgraph cluster_ddr { label="DDR"; style="rounded"; color="#888888"; fontsize=12;
+    ram [label="guest RAM / ROM / VRAM"];
+    stg [label="staging\n(window + DMA buffers)"];
+  }
+
+  core -> dec [label="c_req"];
+  dec -> arb [label="RAM/ROM/VRAM"];
+  dec -> win [label="all other PAs\n(ch 0 regs too)"];
+  eng -> shim [label="descriptors, data,\nstatus write-back", color="#2b6cb0", fontcolor="#2b6cb0"];
+  shim -> arb;
+  shim -> sarb [label="pre/post snoops"];
+  snp -> sarb;
+  sarb -> core [label="L2 snoop port"];
+  arb -> ram [label="lane 0"];
+  arb -> stg [label="device bytes\n(lane 0)", color="#2b6cb0", fontcolor="#2b6cb0"];
+  win -> stg [label="records (lane 1)"];
+  stg -> svc [style=dashed];
+  stg -> dev [style=dashed, dir=both];
+  svc -> board;
+  dev -> board [dir=both];
+  board -> imgs [dir=both];
+  eng -> dev [label="commands / status\n(AXI registers)", dir=both, color="#2b6cb0", fontcolor="#2b6cb0"];
+  board -> irq [label="GC output", style=dashed];
+  irq -> core;
+}

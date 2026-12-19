@@ -1,0 +1,472 @@
+# Grand Central DBDMA (then the 53C94) in RTL -- plan
+
+dsheffie 2026-12-18: "yes write the plan".  Status
+(2026-12-19): phases 0 and 1 done, Curio's DMA engine runs on the FPGA.  Next is
+phase 2, the 53C94: dsheffie chose to finish SCSI (depth first) before the other
+DMA channels, so the old phases 2 and 3 swapped.
+
+## Why
+
+Kansas today is the ES40 split (README): the core and its caches are RTL, and
+every Mac device is the C++ board model on the ARM, reached through
+`arm_window`.  Rhapsody DR2 on the board (2026-12-18) showed what that split
+costs for DMA devices.  None of these problems exist on the ISS:
+
+* **Time is wall clock.**  The models were written for instruction-counted
+  time.  A sequencer chain anchored at `now()` stretched one step per
+  `mac_tick`, so the MESH probe failed (fixed with `cb_time`, uncommitted
+  somerset).
+* **DMA coherence is a software protocol.**  Every DBDMA descriptor fetch,
+  buffer move and status write-back goes through kansas_arm's
+  `dma_rd_ready` / `g_out_pending` / `g_out_clean` snoop bookkeeping plus a
+  1 µs retry timer.  The surviving bug: about 2 in 15 boots, Open Firmware
+  polls RAM for 6-8 s after a 53C94 disconnect (no device loads at all) and
+  then resets the bus.  The suspect is a late or lost DBDMA status write-back.
+* **Every chip register access is an ARM round trip** of about 1-2 µs (about
+  17 µs with SCSI_DBG on).  OF's disconnect-to-next-command step takes about
+  100 ms on the board and 0.4 ms on the ISS.
+
+Henry (IP22) already solved this class of problem: the DMA engine is RTL, it
+masters DRAM with the L2 snooped around each access, and the ARM only stages
+sectors.  This plan applies the same split to Kansas, starting with DBDMA.
+
+## Before / after (FPGA)
+
+Motherboard partitioning: `figs/board_partition.png`.  Rendered: `figs/before.png`, `figs/phase1.png`, `figs/phase3.png` (sources `figs/*.dot`; `dot -Tpng -Gdpi=130 X.dot -o X.png`).
+
+### Before (today)
+
+```
+ Zynq PL (kansas_soc)                                          Zynq PS (ARM, kansas_arm)
+ +--------------------------------------------------------+    +------------------------------------+
+ |  core_l1d_l1i (somerset core, L1I/L1D, inclusive L2)   |    |  mac_board_t (C++ board model)     |
+ |     |  c_req (16B line bus, PA)          ^ snoop port  |    |   Grand Central int ctl            |
+ |     v                                    |             |    |   DBDMA x6 (mac_dbdma.cc)  <-----+ |
+ |  PA decode                               |             |    |   53C94 / MESH (mac_scsi.cc)     | |
+ |   RAM/ROM/VRAM --------------------------+--> lane 0 --+--> |   MACE, ESCC, Cuda, SWIM3, AWACS | |
+ |   everything else (GC, Curio, MESH, ...)              |  |  |   disks/CD images  <-------------+ |
+ |        |                                 |             |  |  |                                    |
+ |        v                                 |             |  |  |  win_service_one: one record per  |
+ |  arm_window: 16B record per access ------+--> lane 1 --+--+->|   MMIO access (1-2 us each)        |
+ |   (stores posted, loads held for answer) |   staging   |  |  |                                    |
+ |                                          |             |  |  |  DMA: dma_wr / dma_rd_ready queue |
+ |  arm_snoop <-- ARM doorbell: WBINV one line            |  |  |   -> snoop_line() per 16B line     |
+ |                                                        |  |  |   -> write DDR directly            |
+ |  ext_irq  <-- ARM (Grand Central's output)             |  |  |                                    |
+ +--------------------------------------------------------+  |  +------------------------------------+
+                                                             v
+                                                     DDR (guest RAM, ROM, VRAM, staging)
+```
+
+Every DBDMA descriptor word, data byte and status write is done by the ARM
+straight into DDR, bracketed by per-line snoop doorbells.
+
+### After (phase 1: the DBDMA engine in RTL, Curio channel first)
+
+```
+ Zynq PL (kansas_soc)                                                     Zynq PS (ARM)
+ +------------------------------------------------------------------+    +-------------------------------+
+ |  core_l1d_l1i                                 L2 snoop port       |    |  mac_board_t                  |
+ |     | c_req                                        ^              |    |   GC int ctl (phase 1)        |
+ |     v                                              |              |    |   53C94 / MESH models         |
+ |  PA decode                                    snoop arbiter       |    |   other DBDMA channels (C++)  |
+ |   RAM/ROM/VRAM ------------------+               ^      ^         |    |   disks/CD images             |
+ |   everything else                |               |      |         |    |   gives the engine commands   |
+ |                                  |  +-- cmd/stat |   arm_snoop    |    |   (AXI regs), stages the      |
+ |        |                         |  v            |                |    |   device's bytes, sets its    |
+ |        |                         | +----------------------------+ |    |   status bits, raises its     |
+ |        |                         | | dbdma_engine (NEW)         | |    |   interrupt                   |
+ |        |                         | |  channel ctx: ctl/status,  | |    |                               |
+ |        |                         | |  cmd_ptr, int/br/wait sel  | |    |                               |
+ |        |                         | |  FSM: FETCH -> EXEC ->     | |    |                               |
+ |        |                         | |    FINISH (wb status)      | |    |                               |
+ |        |                         | |  one byte mover            | |    |                               |
+ |        |                         | +----------------------------+ |    |                               |
+ |        |                         |    | guest side     | device   |    |                               |
+ |        |                         |    v                | side     |    |                               |
+ |        |                         | dma_snoop_shim      |          |    |                               |
+ |        |                         | (Henry: PRE WBINV,  |          |    |                               |
+ |        |                         |  FWD, POST DROP)    |          |    |                               |
+ |        |                         |    |                v          |    |                               |
+ |        |                         v    v         staging bufs <----+----+-> ARM fills/drains           |
+ |        |                    mem_arbiter (Henry)      (lane 0)    |    |                               |
+ |        |                     core : DMA weighted         |        |    |                               |
+ |        v                          |                      |        |    |                               |
+ |  arm_window ----------------------|----------------------+--------+--> win_service_one (non-DMA     |
+ |                                   v                      |        |      devices, chip registers)    |
+ |  ext_irq <-- ARM (GC)          lane 0                    |        |                                  |
+ +-----------------------------------|----------------------|--------+                                  |
+                                     v                      v                                          |
+                                   DDR (guest RAM ...)    DDR staging                                  |
+```
+
+Descriptor fetch, data moves and status write-back become ordered DRAM
+accesses from one RTL master, snooped by the L2 exactly as Henry's are.  The
+ARM never touches guest RAM for this channel, so `dma_rd_ready`, the snoop
+queue and the retry timer go away for it.
+
+### After (phases 2 and 3: the 53C94 and every channel in RTL)
+
+```
+  core --> PA decode --> Curio 53C94 regs (RTL, MAME-structured FSM)
+                               | DREQ/DACK, phase           ^ irq --> GC (RTL, phase 2)
+                               v                            |
+                         dbdma_engine (all GC channels) ----+
+                               | guest side                  | target side
+                               v                             v
+                     dma_snoop_shim -> mem_arbiter -> DDR    target mailbox + sector staging
+                                                                  ^
+                                                                  | CDB in, status/sense out,
+                                                         ARM: disk/CD images only (Henry's split)
+```
+
+## Phases
+
+Each phase ends with a co-sim match (tb/kansas_core vs the ISS) and FPGA
+boots of DR2, Mac OS 8 and NetBSD/macppc before moving on.
+
+### Phase 0: interface and reference (C++ only)
+
+1. Freeze the reference behavior.  `mac_dbdma.cc` is already a clean
+   fetch / execute / finish loop.  Document its deviations from DingusPPC (the
+   wait-condition stall, key > 0, DEAD) and cross-check the command semantics
+   against QEMU's `mac_dbdma.c` (dingusppc-models-suspect: don't trust one
+   source).
+2. Define the ARM <-> RTL device-side contract for a channel, modeled on
+   Henry's `docs/arm-device-protocol.md` and `scsi_stage.sv`:
+   * **INPUT** (device -> memory): the ARM stages N bytes as 16B beats in the
+     staging ring and posts {count, seq}.
+   * **OUTPUT** (memory -> device): the engine stores beats to staging and
+     posts completions the ARM drains.
+   * **Device status bits** (DBDMA status [7:0], used by the wait/branch/
+     interrupt selects; the model's `set_stat`) are an ARM-written register.
+   * **IRQ**: a per-channel pending bit the ARM reads and folds into
+     `gc_int_events`, until the GC interrupt controller moves to RTL (phase 2).
+3. Split `mac_dbdma_t` at that same contract in C++.  The ISS keeps its
+   model; kansas_arm talks to the RTL engine for the channels that are RTL.
+   This lets channels move one at a time.
+
+### Phase 1: dbdma_engine, Curio channel (ch 0)
+
+* `rtl/dbdma_engine.sv`: one channel context (ChannelControl/Status, CommandPtr,
+  IntSelect, BranchSelect, WaitSelect) plus the FSM:
+  * **FETCH:** one 16B line, the descriptor, little-endian fields.
+  * **EXEC:** INPUT/OUTPUT_MORE/LAST through the mover; STORE/LOAD_QUAD; NOP;
+    STOP.
+  * **FINISH:** evaluate wait, then branch, then interrupt; write back
+    res_count and xferStatus.
+  * Completion and IRQ only after the shim's POST of the last write (D2).
+* The mover: reuse Henry `dma_engine.sv`'s rotate + lane-mask byte mover
+  (guest side byte-aligned, staging side 16B-aligned).
+* Memory: Henry's `dma_snoop_shim.sv` and `mem_arbiter.sv`, unchanged, in
+  front of lane 0.  The core becomes master 0 of the arbiter.  The L2 snoop
+  port gets a 2-way arbiter: arm_snoop and the DMA shim.
+* Decode: unchanged.  Channel 0's registers stay in the window and the ARM
+  hands them to the engine (see "The contract as built").
+* kansas_arm: channel 0 goes through the new contract; the other channels keep
+  `mac_dbdma_t` and the snoop path.
+* **Done when:**
+  * co-sim matches over a DR2 boot;
+  * the DR2 OF-stall hunt shows 0 in 20 boots;
+  * Mac OS 7.5.3 and NetBSD boot (this plan said Mac OS 8: there is no image);
+  * WNS is >= 0 at the current clock.
+
+### Phase 2: SCSI, depth first
+
+**2a. Restructure the C++ 53C94** (`sc53c94_t`), simulator only:
+
+1. Record a reference first: every 53C94 register access, interrupt edge and
+   DREQ edge, from each OS we boot.
+2. Rewrite it in MAME `ncr53c90.cpp`'s structure, with the target behind the
+   same interface the ARM will provide:
+   * explicit state enum;
+   * per-byte REQ/ACK at the sync period;
+   * the queued command released on the interrupt-status read;
+   * sequence step on failure;
+   * selection timeout = 8192 x STO x CCF.
+3. **Done when** Mac OS, DR2, MOSXS, NetBSD and AIX boot as far as before, and
+   every difference in the register traffic is explained.
+
+**2b. Grand Central's interrupt controller in RTL:** events/mask/levels/clear,
+about 100 lines.  The ARM-modeled devices raise their levels through a doorbell;
+the RTL devices wire in directly.  This drops the `mac_tick` `REG_EXT_IRQ` copy.
+It comes before the chip so that the 53C94's interrupt never goes through the ARM.
+
+**2c. The 53C94 in RTL,** a transliteration of 2a:
+
+* Initiator mode only: the DR2 driver disables disconnect, tagged queuing and
+  sync, so reselection and synchronous transfer come later if an OS needs them.
+* DREQ/DACK connects to dbdma_engine's device side on chip.
+* Direct decode of the chip's and channel 0's registers.  They move together,
+  because drivers rely on the order of accesses to the two.  A register store
+  must complete without waiting for the engine: the L2 takes no snoop while it
+  holds an uncached store, so an engine behind one would deadlock (see "The
+  contract as built").  Check that rule with a Murphi model before the RTL.
+* The ARM keeps the targets: a CDB mailbox (Henry's `scsi_shim`
+  request/sequence doorbell), staged sectors, posted status and sense.
+* **Done when** a testbench matches 2a on random traffic, co-sim matches over a
+  DR2 boot, and DR2, Mac OS 7.5.3 and NetBSD boot on the FPGA.
+
+Slow storage still stalls the ARM's main loop after this; disk I/O on its own
+thread in kansas_arm is separate work.
+
+### Phase 3: the other channels
+
+* N channel contexts, one mover, round-robin per access (Henry's
+  `dma_engine` structure).  Order: MESH (0xa), MACE TX/RX (2/3), floppy (1),
+  audio (8).  Audio is periodic and the most timing-sensitive, so it goes last.
+* At this point kansas_arm no longer needs `dma_rd_ready` / `dma_wr` for
+  guest memory at all.
+* The MESH chip would follow 2a-2c's pattern if needed.  Today only its probe
+  matters (the CD and disk are on Curio).
+
+## Decisions for dsheffie
+
+1. **Memory path for DMA.**
+   * **Option A (recommended): Henry's.** Snoop the L2 around each DRAM
+     access: PRE WBINV, POST DROP, protocol D1-D5 in somerset
+     `INCLUSIVE_L2_PROTOCOL.md`, Murphi-proved, already on silicon in Henry.
+   * **Option B:** route DMA through the L2 as a coherent master.  This is
+     cleaner, but it means a new L2 port and new proofs.
+2. **GC interrupt controller:** phase 2 as written, or pull it into phase 1
+   (small, and it removes a per-tick ARM copy).
+3. **Phase 1 scope:** Curio channel only (smallest, it's the one with the bug)
+   or Curio + MESH together.
+
+## Risks
+
+* Area and timing on a design that already needs care.  The mover is one
+  128-bit rotator.  The channel contexts are small; keep them in flops, or
+  LUTRAM if the count grows.
+* The arbiter adds latency to core misses.  Henry's weighted round robin
+  favors the core; measure IPC on the Mac boot before and after.
+* Byte order: DBDMA descriptors are little-endian on a big-endian guest.  Get
+  the swap right once in the engine, and test it with an odd-aligned buffer
+  (Henry's IRIX +8 case).
+* Mid-transfer ownership: a channel moving from ARM to RTL while active.
+  Switch channels only at build time; no runtime handoff.
+
+## Defaults taken at kick-off (2026-12-18)
+
+The three decisions above were not answered.  Work started with the recommended
+option for each; any of them can still be overridden:
+
+* Option A for the memory path (Henry's).
+* The GC interrupt controller moves in phase 2 (now 2b).
+* Phase 1 is the Curio channel only.
+
+## Phase 0, step 1: the reference engine vs QEMU
+
+`somerset/mac_dbdma.cc` is DingusPPC's DMAChannel.  It was cross-checked against
+QEMU `hw/misc/macio/mac_dbdma.c` (`~/code/qemu`).  Both boot Mac OS, so a
+divergence is a question, not a bug.  The RTL keeps somerset's behavior
+everywhere (it boots Mac OS 8, DR2, MOSXS and NetBSD) unless a row says
+otherwise, so co-sim against the ISS stays exact.
+
+| # | Point | somerset (DingusPPC) | QEMU | RTL |
+|---|---|---|---|---|
+| 1 | Condition select width (wait/branch/int) | mask/value bits [7:0] over status [7:0] | bits [3:0] only | somerset.  Curio's DREQ is bit 5, so a 4-bit select could not see it.  Confirm the spec's width if a DBDMA document turns up. |
+| 2 | Order at command end | wait, branch (sets BT), write-back, irq | wait, write-back, irq, branch | somerset: the written xferStatus carries this command's BT.  No driver seen reading BT. |
+| 3 | xferStatus value | ch_stat \| ACTIVE, for commands < STOP | the full status register | same in practice; somerset |
+| 4 | Clearing RUN while ACTIVE | evaluates the current command's interrupt condition (may raise the irq) | completes/flushes the command, then drops ACTIVE; no irq | somerset for co-sim, flagged suspect: an irq on stop is a DingusPPC artifact candidate.  Revisit in phase 2 with QEMU/MAME behavior. |
+| 5 | WAKE without RUN | sets ACTIVE and runs | ignored unless RUN | somerset; flagged.  No driver path seen that wakes a stopped channel. |
+| 6 | key != 0 on INPUT/OUTPUT | logged, command not run | KEY_STREAM0-3 treated as data | somerset (Curio never uses a key) |
+| 7 | LOAD/STORE_QUAD to a non-RAM address | does the MMIO access (Rhapsody's MESH channel programs issue MESH commands this way) | KEY_SYSTEM only | somerset: in RTL this is an access through `arm_window`, a second requester (see the contract) |
+| 8 | FLUSH on INPUT | writes back res_count / status mid-command | writes back on completion | somerset |
+
+| 9 | WAKE while PAUSEd | sets ACTIVE and goes on with whatever transfer the stopped command left queued | no run while PAUSE | RTL starts from CommandPtr.  The one known difference from the reference; the unit test does not issue it.  No driver path seen. |
+
+Two more cases where the reference never returns and the RTL does: a NOP or QUAD
+whose wait condition holds stalls (the C++ loops), and key != 0 goes DEAD (the
+C++ refetches the same command forever).
+
+## The contract as built (phase 1, 2026-12-18)
+
+This replaces "Phase 0, step 2" below (rings, free-running indices, direct
+register decode), which stays as the record of what phase 0 tested.
+
+**Why it changed.**  Decoding channel 0's registers in the PL takes them out of
+the window's order with the 53C94's registers, which are still on the ARM: a
+driver that writes the chip and then the channel could have the second seen
+first.  It can also deadlock: the L2 takes no snoop while it holds an uncached
+store (only loads can be NACKed), and an engine behind that store needs snoops.
+With the registers in the window neither arises, and the rings, sequence epochs
+and second window requester are not needed.  The cost is that a channel register
+access is still an ARM round trip.  Direct decode is for phase 2c, when the 53C94
+is in the PL too.
+
+**The engine runs one command at a time** and then walks descriptors until it
+blocks (stopped, stalled on a wait, or a device has to move data).  It is quiet
+between commands, so its state can be read back without races.
+
+* `cmd_data`, then `cmd = {seq[23:0], op[7:0]}`; stat0 shows `seq` when done.
+* ops: 00 ChannelControl; 0c CommandPtr; 10/14/18 Interrupt/Branch/WaitSelect;
+  40 device status {mask, value}; 44 the device moved N bytes; 48 the ARM did
+  the register quad.
+* stat0 {seq, data, newx, irq, quad_ld, quad_st, out, in}; stat1 {buffer
+  offset, length}; stat2 {ChannelStatus, res_count}; stat3 CommandPtr; stat4
+  address; stat5 STORE_QUAD value.
+* AXI: write 0x38 cmd_data, 0x37 cmd; read 0x22, 0x23, 0x38, 0x39, 0x3C, 0x3D.
+* Staging: one linear buffer per direction, IN `0x1e800000`, OUT `0x1ec00000`.
+  Data sits at the guest address's low 4 bits, so the engine needs no rotator.
+* A LOAD/STORE_QUAD of a device register is done by the ARM (op 48).
+
+`somerset/dbdma_rtl.hh` (`dbdma_rtl_t`) is the ARM side: one source for
+kansas_arm, the unit test and kansas_core.  It must not run while a window load
+is being served, and the interrupt output is held while it is busy, so the CPU
+never sees a transfer's end before its data.
+
+`--dma-model` (kansas_arm, kansas_core) runs the channel on the C++ model
+instead, for A/B on the same bitstream.
+
+**Tests.**  `tb/dbdma_tb SEED PROGRAMS`: the engine under `dbdma_rtl.hh` against
+`mac_dbdma.cc` on random descriptor programs.  60 seeds x 1500 programs pass.
+`kansas_core --checker 1 --ff N`: 38 windows of 12M cycles with SCSI DMA in them
+(DR2, Mac OS 7.5.3, NetBSD) pass.  No window has a register quad in it, and the
+checker takes the DMA's bytes from the RTL's own stores, so it shows coherence;
+the data is checked by dbdma_tb.
+
+**FPGA (2026-12-18, kansas_dbdma.bit, uncommitted):** WNS +0.049 ns (was +0.222;
+the worst path is the core's FP convert), LUTs 85.2% (was 83.3%), no latches.
+
+* DR2 OF-stall hunt: **no stall in 40 alternating boots, 20 with the engine and
+  20 with `--dma-model`**, same bitstream.  So the stall did not reproduce even
+  without the engine, and the engine gets no credit for it: 0 in 20 only bounds
+  each side's rate below ~14% (95%).  A clean boot has exactly 880 53C94
+  interrupts before the first bus reset (as the ISS); a stall has fewer and 5-8 s
+  of silence before it.  (Two earlier hunts used a detector that could not see it.)
+* Time to the kernel's first bus reset: 27.93 s engine, 28.45 s `--dma-model`
+  (means of 20, ranges do not overlap).
+* Next bitstream, not loaded yet: with a pipe stage in the FP convert, WNS is
+  +0.154 ns and LUTs 84.4%.
+* DR2 reaches the login window.
+* DR2 disk soak (/etc/daily every minute, kernel with a SCSI watchdog, 2026-12-19):
+  **470 minutes, 498 jobs, no SCSI timeout**, with the disk image in the board's
+  RAM.  With the image on the SD card it hit SCSI timeouts twice in about 3 hours:
+  kansas_arm reads and writes the image in its main loop, so when the card blocks
+  (writes of up to 7.9 s measured) every device stops while the guest's clock runs.
+* Mac OS 7.5.3 reaches the Finder.
+* NetBSD 11.1 reaches sysinst from the CD (type the boot command after ~25G
+  ticks: this ROM takes ~5 minutes to its prompt on the FPGA).
+* No boot used a register quad on this channel: only dbdma_tb covers them.
+
+## Phase 0, step 2: the ARM <-> RTL channel contract (superseded)
+
+The C++ device interface today is small:
+
+* **channel -> device:** `xfer_from(buf, len)` and `xfer_to(buf, len)`.  The
+  device moves at most `len` bytes and returns how many it actually moved
+  (pull semantics).
+* **device -> channel:** `set_stat(v)` (device status bits [7:0]; Curio DREQ
+  is bit 5, MACE TX sets 0x20), `xfer_retry()` (a kick when data appears), and
+  `dma_is_ready()` (whether the channel wants data).
+
+The contract carries exactly that across the boundary.  It follows Henry's
+invariants (`docs/arm-device-protocol.md`):
+
+* after boot, the ARM never touches guest memory;
+* the engine owns everything the guest can observe;
+* data crosses only through staging rings, with free-running indices; payload,
+  then entry, then index;
+* doorbells carry the new index.
+
+### Per channel
+
+Everything is a free-running 32-bit byte count.
+
+| Name | Owner | Meaning |
+|---|---|---|
+| `in_want` | PL (control block) | total bytes INPUT commands have asked for.  The ARM may deliver up to `in_want - in_prod`, which is `xfer_from`'s `len`.  A device never delivers more than the channel asked for, so its FIFO and transfer counter stay as the guest expects. |
+| `in_prod` | ARM (doorbell) | total bytes the device delivered into the IN ring |
+| `in_cons` | PL (control block) | total IN bytes the engine has stored to guest memory |
+| `out_prod` | PL (control block) | total bytes OUTPUT commands gathered into the OUT ring |
+| `out_cons` | ARM (doorbell) | total bytes the device accepted (`xfer_to`'s return) |
+| `dev_stat` | ARM (doorbell) | device status bits [7:0] plus a sequence number in [31:8]; the engine applies them on a new sequence (`set_stat`) |
+| `irq_count` | PL (control block) | interrupts raised; the ARM raises `gc_irq` once per increment, until the GC interrupt controller is RTL |
+| `run_seq` | PL (control block) | bumped when the channel starts or stops, so the ARM proxy can drop a stale want (the RUN-clear and FLUSH residual paths) |
+
+Completion follows the C++ semantics exactly:
+
+* An **INPUT** command completes when `in_cons` reaches its end, i.e. the
+  device delivered everything.
+* An **OUTPUT** command completes only when `out_cons` passes its last byte,
+  i.e. the device took it all, as `xfer_to` returning the full count does
+  today.  Until then `res_count` counts down as `out_cons` moves.
+* The engine never holds the memory port while it waits for the ARM.
+
+### Device-register quads (divergence row 7)
+
+A LOAD/STORE_QUAD whose address is not RAM becomes one `arm_window` record,
+issued by the engine as a second requester.  It goes through the same ring,
+ordering and NACK rules as a core MMIO access, so the ARM side needs no new
+code.
+
+### Staging layout
+
+Device PA, so the core can never cache it (as Henry).  The control block:
+
+| Offset | Contents |
+|---|---|
+| `0x1e000000` | the control block |
+| `+0x60` | the window's `WIN_PROD` (exists) |
+| `+0x80 + 32*ch` | per-channel PL indices: `in_want`, `in_cons`, `out_prod`, `irq_count`, `run_seq` |
+
+The data rings:
+
+| Offset | Size | Contents |
+|---|---|---|
+| `0x1e200000` | | the window's record ring (exists) |
+| `0x1e800000 + 64KB*ch` | 64 KB | per-channel IN ring (device -> mem) |
+| `0x1ec00000 + 64KB*ch` | 64 KB | per-channel OUT ring (mem -> device) |
+
+The ARM-owned doorbells (`in_prod`, `out_cons`, `dev_stat`) are S00_AXI write
+registers.  Their addresses are to be allocated next to the window's.
+
+### Phase 0, step 3: the same contract in C++ first
+
+**As built (2026-12-18).**  The ring code (`dbdma_ring.hh`, `--dbdma-split`) was
+removed when the contract changed; `mac_dma_chan_t` stays.
+
+* `dbdma_ring.hh` has `dbdma_rings_t` (the indices plus 64 KB IN/OUT rings)
+  and `dbdma_port_t` (the device-side servicer, header-only so kansas_arm and
+  the TB can share it).
+* `mac_dma_chan_t` is the interface a device holds as its channel.
+* `mac_dbdma_t` gained a ring mode (`ring_from_device` / `ring_to_device` /
+  `ring_kick` / `ring_drop`).
+* `ppc_iss --dbdma-split` routes the Curio channel through it.  The default
+  stays the reference engine, which is what the DingusPPC lockstep needs.
+
+**Validated (2026-12-18).**  `--dbdma-split` against the pre-refactor binary:
+DR2 (15G instructions), Mac OS 7.5.3 (8G) and NetBSD (36G) give the same
+console, stderr and register dump (heap pointers and the new DBDMA debug lines
+masked), and the same frame where there is one (NetBSD has no display mode).
+One bug found on the way: the port's IN buffer was not zeroed, so when a target
+answers short (`xfer_from` still reports the full count) stack garbage reached
+guest memory.  The ARM servicer must zero the tail too.
+
+The kansas_arm timer fix (`cb_time`) is gated by `sched_from_due`, set only by
+kansas_arm, for the same lockstep reason.
+
+`mac_dbdma_t` splits along the contract into two halves:
+
+* `dbdma_engine_t`: registers plus the descriptor walk.  It sees only guest
+  memory and the rings.
+* `dbdma_port_t`: what a device holds as its `channel`, with the same
+  `set_stat` / `xfer_retry` / `dma_is_ready` API.  It services the rings by
+  calling `dev->xfer_from` / `xfer_to`.
+
+On the ISS both halves run in-process.  The rings are a host buffer, and the
+port services the rings synchronously at the same points the current code
+calls the device, so instruction timing is unchanged.
+
+**Success criterion:** ISS SCSI_DBG logs and instruction counts are
+byte-identical before and after the split on:
+
+* the DR2 boot (700M instructions);
+* the Mac OS 8 boot;
+* the NetBSD/macppc boot.
+
+On kansas_arm, `dbdma_engine_t` is then replaced channel by channel with the
+RTL, and `dbdma_port_t` talks to it over AXI and staging.  This is the same
+servicer source on the ISS, in the TB co-sim and on silicon, which is Henry's
+lesson in verification item 2.
