@@ -12,6 +12,8 @@ for tok in re.findall(r'`ifdef VERILATOR|`endif|[A-Za-z_][A-Za-z0-9_]*', hdr.spl
     names.append(tok)
 MEM = {'mem_req_valid', 'mem_req_addr', 'mem_req_store_data', 'mem_req_opcode', 'mem_req_mask',
        'mem_req_uncached', 'mem_rsp_valid', 'mem_rsp_bad', 'mem_rsp_retry', 'mem_rsp_load_data'}
+# the L2's DMA window comes from dma_snoop_shim: not ports of the SoC
+INNER = {'dma_win_valid', 'dma_win_addr'}
 decl = {}
 for m in re.finditer(r'^\s*((?:input|output)\s+logic\b[^;]*?)\b([A-Za-z_][A-Za-z0-9_]*)\s*;', body, re.M):
     decl[m.group(2)] = re.sub(r'\s+', ' ', m.group(1)).strip()
@@ -20,7 +22,7 @@ plist = []
 for n in names:
     if n.startswith('`'):
         plist.append(n)
-    elif n not in MEM:
+    elif n not in MEM and n not in INNER:
         plist.append(n)
 NEW = ['mem_req_valid', 'mem_req_addr', 'mem_req_store_data', 'mem_req_opcode', 'mem_req_mask',
        'mem_rsp_valid', 'mem_rsp_load_data',
@@ -64,7 +66,8 @@ for p, w in (('mem_req_valid', 'c_req_valid'), ('mem_req_addr', 'c_req_addr'),
              ('mem_req_store_data', 'c_req_store_data'), ('mem_req_opcode', 'c_req_opcode'),
              ('mem_req_mask', 'c_req_mask'), ('mem_req_uncached', 'c_req_uncached'),
              ('mem_rsp_valid', 'c_rsp_valid'), ('mem_rsp_bad', "1'b0"), ('mem_rsp_retry', 'c_rsp_retry'),
-             ('mem_rsp_load_data', 'c_rsp_load_data')):
+             ('mem_rsp_load_data', 'c_rsp_load_data'),
+             ('dma_win_valid', 'w_dma_win_valid'), ('dma_win_addr', 'w_dma_win_addr')):
     inst.append('\t\t.%s(%s),' % (p, w))
 inst[-1] = inst[-1].rstrip(',')
 print(rest.replace('//@@INST@@', '\n'.join(inst)), end='')

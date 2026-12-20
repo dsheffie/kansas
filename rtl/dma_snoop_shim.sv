@@ -1,4 +1,4 @@
-// copied unchanged from henry rtl/dma_snoop_shim.sv (cf40d2e, same author)
+// from henry rtl/dma_snoop_shim.sv (cf40d2e, same author), plus win_valid / win_addr
 `include "machine.vh"
 // -----------------------------------------------------------------------------
 // dma_snoop_shim.sv -- make one DMA master coherent with the inclusive L2.
@@ -12,10 +12,11 @@
 //         transit, D3) and invalidates.  DRAM is now current for the device.
 //   FWD   the access itself, through the arbiter, at DRAM.
 //   POST  (writes only) WBINV-snoop the line again: invalidate any copy refilled
-//         since PRE (D2), so the CPU's next read misses to the device data.  A
-//         wrong-path refill is clean, so this is a plain invalidate; WBINV rather than
-//         a discard so a CPU store is never thrown away (it can only be present if the
-//         CPU wrote a device-owned line, which the non-coherent OS rule excludes).
+//         since PRE (D2), so the CPU's next read misses to the device data.
+//   win_valid is up from PRE to POST's done of a write: the L2 refills none of the
+//         line meanwhile.  Else a CPU store to it would make an old copy dirty, and
+//         POST would write that back over the device's data (somerset
+//         formal/murphi/ppc_resv.m, WIN).
 //   RSP   hand the response to the engine.
 //
 // The engine can therefore only report done (descriptor released, IRQ) after the
@@ -53,7 +54,10 @@ module dma_snoop_shim
    output logic [`PA_WIDTH-1:0]    snp_req_addr,
    output logic                    snp_req_wbinv,      // 1 = WBINV (PRE and POST)
    input  logic                    snp_req_ack,
-   input  logic                    snp_done);
+   input  logic                    snp_done,
+   // ---- a write is between its two snoops (the L2's dma_win_*) ----
+   output logic                    win_valid,
+   output logic [`PA_WIDTH-1:0]    win_addr);
 
    typedef enum logic [2:0] {
       S_IDLE      = 3'd0,
@@ -111,6 +115,8 @@ module dma_snoop_shim
 	snp_req_valid = 1'b0;
 	snp_req_addr = w_line;
 	snp_req_wbinv = 1'b1;
+	win_valid = w_is_wr && !w_staging && (r_state != S_IDLE) && (r_state != S_RSP);
+	win_addr = up_req_addr;
 	case(r_state)
 	  S_IDLE:
 	    begin

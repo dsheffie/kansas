@@ -372,6 +372,9 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    wire 		 c_snoop_req_ack;
    wire 		 c_snoop_req_wbinv;
    wire 		 c_snoop_done;
+   /* the DMA engine's write is between its two snoops (dma_snoop_shim.sv) */
+   wire 		 w_dma_win_valid;
+   wire [`PA_WIDTH-1:0]  w_dma_win_addr;
    wire 		 c_ext_irq;
 
    core_l1d_l1i core (
@@ -484,7 +487,9 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
 		.mem_rsp_valid(c_rsp_valid),
 		.mem_rsp_bad(1'b0),
 		.mem_rsp_retry(c_rsp_retry),
-		.mem_rsp_load_data(c_rsp_load_data)
+		.mem_rsp_load_data(c_rsp_load_data),
+		.dma_win_valid(w_dma_win_valid),
+		.dma_win_addr(w_dma_win_addr)
 		);
 
    // =====================================================================
@@ -661,7 +666,9 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
       .snp_req_addr(w_dsnp_req_addr),
       .snp_req_wbinv(w_dsnp_req_wbinv),
       .snp_req_ack(w_dsnp_req_ack),
-      .snp_done(w_dsnp_done)
+      .snp_done(w_dsnp_done),
+      .win_valid(w_dma_win_valid),
+      .win_addr(w_dma_win_addr)
       );
 
    snoop_arb u_snoop_arb
