@@ -173,19 +173,28 @@ boots of DR2, Mac OS 8 and NetBSD/macppc before moving on.
 
 ### Phase 2: SCSI, depth first
 
-**2a. Restructure the C++ 53C94** (`sc53c94_t`), simulator only:
+**2a. Restructure the C++ 53C94** (`sc53c94_t`), simulator only.  **Done 2026-12-19**
+(somerset a6a8754: `mac_53c94.cc`, `ppc_iss --scsi-fsm`, `--scsi-log`):
 
 1. Record a reference first: every 53C94 register access, interrupt edge and
    DREQ edge, from each OS we boot.
 2. Rewrite it in MAME `ncr53c90.cpp`'s structure, with the target behind the
    same interface the ARM will provide:
    * explicit state enum;
-   * per-byte REQ/ACK at the sync period;
+   * beats of up to the 16 byte FIFO at 10 MB/s, the counts exact to the byte
+     (not a REQ/ACK per byte: the RTL's target is a staging buffer);
    * the queued command released on the interrupt-status read;
    * sequence step on failure;
    * selection timeout = 8192 x STO x CCF.
 3. **Done when** Mac OS, DR2, MOSXS, NetBSD and AIX boot as far as before, and
    every difference in the register traffic is explained.
+
+Result: all six boot as far.  Mac OS (CD) and NetBSD traffic is identical; the
+others differ in the number or order of CDBs, put down to the data now taking
+time (not traced CDB by CDB).  A short INQUIRY now leaves its residual count
+(`sc53c94_t` claimed the whole length).  Not exercised by any boot: parity
+errors, a target disconnecting mid transfer, some pad and select-with-ATN3
+commands; 2c's random-traffic testbench has to cover them.
 
 **2b. Grand Central's interrupt controller in RTL:** events/mask/levels/clear,
 about 100 lines.  The ARM-modeled devices raise their levels through a doorbell;

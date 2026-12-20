@@ -14,7 +14,7 @@ UNAME_S = $(shell uname -s)
 SOM = ../somerset
 RTL = ../rtl
 
-OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_control.o mac_swim3.o mac_mace.o mac_escc.o fp_iss.o disassemble.o helper.o sparse_mem.o
+OBJ = top.o verilated.o verilated_vcd_c.o loadelf.o interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_53c94.o mac_control.o mac_swim3.o mac_mace.o mac_escc.o fp_iss.o disassemble.o helper.o sparse_mem.o
 
 SV_SRC = $(wildcard $(RTL)/*.sv) $(wildcard $(SOM)/*.sv) $(wildcard $(SOM)/*.vh)
 
@@ -96,7 +96,7 @@ obj_kansas/Vcore_l1d_l1i__ALL.a : $(SV_SRC) ../sv2v_defines
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_kansas -f Vcore_l1d_l1i.mk
 
 # dbdma_tb: dbdma_engine.sv against the reference engine, mac_dbdma.cc (random)
-TB_OBJ = interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_control.o mac_swim3.o mac_mace.o mac_escc.o fp_iss.o disassemble.o loadelf.o helper.o sparse_mem.o verilated.o
+TB_OBJ = interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_53c94.o mac_control.o mac_swim3.o mac_mace.o mac_escc.o fp_iss.o disassemble.o loadelf.o helper.o sparse_mem.o verilated.o
 
 obj_dbdma/Vdbdma_engine__ALL.a : $(RTL)/dbdma_engine.sv $(SOM)/machine.vh
 	$(VERILATOR) -cc $< +incdir+$(SOM) --top-module dbdma_engine --Mdir obj_dbdma
