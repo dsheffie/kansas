@@ -29,8 +29,9 @@ NEW = ['mem_req_valid', 'mem_req_addr', 'mem_req_store_data', 'mem_req_opcode', 
        'win_cons', 'win_ans_lo', 'win_ans_hi', 'win_ans_seq', 'win_prod', 'win_drained', 'win_pend',
        'win_pend_seq', 'vram_base',
        'dma_cmd_data', 'dma_cmd', 'dma_stat0', 'dma_stat1', 'dma_stat2', 'dma_stat3', 'dma_stat4', 'dma_stat5',
+       'scsi_ctl', 'scsi_ans', 'scsi_req', 'scsi_ack', 'scsi_ack_data',
        'gc_base', 'gc_cmd_data', 'gc_cmd', 'gc_events', 'gc_mask', 'gc_levels',
-       '`ifdef VERILATOR', 'mem_req_dma', 'gc_cpu_done', 'gc_cpu_store', 'gc_cpu_reg', 'gc_cpu_rdata', '`endif', 'vram_wide']
+       '`ifdef VERILATOR', 'mem_req_dma', 'dev_cpu_done', 'dev_cpu_store', 'dev_cpu_addr', 'dev_cpu_mask', 'dev_cpu_rdata', 'dev_cpu_retries', '`endif', 'vram_wide']
 # the core's snoop port is behind snoop_arb, its interrupt behind gc_intc
 OWN = {'snoop_req_valid', 'snoop_req_addr', 'snoop_req_ack', 'snoop_req_wbinv', 'snoop_done', 'ext_irq'}
 print(open(sys.argv[2]).read().split('//@@PORTS@@')[0], end='')

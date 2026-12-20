@@ -11,3 +11,7 @@ tb/dbdma_tb
 tb/obj_dbdma/
 tb/gc_tb
 tb/obj_gc/
+tb/soc_dir/build/
+formal/build/
+tb/scsi_tb
+tb/obj_scsi/

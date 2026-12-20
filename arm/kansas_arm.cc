@@ -62,6 +62,7 @@
 #include "win_service.h"
 #include "dbdma_rtl.hh"
 #include "gc_rtl.hh"
+#include "scsi_rtl.hh"
 #include "interpret.hh"
 #include "mac_board.hh"
 #include "x_display.hh"
@@ -82,7 +83,10 @@ enum {
   REG_GC_STAT = 0x31,      /* read : its events; 0x32 mask, 0x33 levels */
   REG_VRAM_WIDE = 0x35,    /* write : [0] Control's wide mode */
   REG_VRAM_BASE = 0x36,    /* write : Control's BAR 2 (0 = unset) */
-  REG_DMA_CMD = 0x37, REG_DMA_DATA = 0x38,   /* write : Curio's DBDMA engine (dbdma_rtl.hh) */
+  REG_DMA_CMD = 0x37, REG_DMA_DATA = 0x38,   /* write : Curio's DBDMA engine (dbdma_rtl.hh), or its
+					      * SCSI's register path (scsi_rtl.hh) */
+  REG_SCSI_CTL = 0x18, REG_SCSI_ANS = 0x19,   /* write : {the 53C94 is the PL's, IDs}; the targets' answer */
+  REG_SCSI_REQ = 0x35, REG_SCSI_ACK = 0x24, REG_SCSI_ACK_DATA = 0x3e,   /* read (the ack one bit up) */
 };
 static const uint32_t CTRL_RESET = 1u << 0, CTRL_RESUME = 1u << 1;
 /* --bp-fault (ENABLE_DEBUG_WATCHPOINT + ENABLE_PC_TRACE bits only): bp_enable and
@@ -491,7 +495,7 @@ static void dump_rtrace() {
 int main(int argc, char *argv[]) {
   std::string kernel, mac_rom, cdr, hd, nvram, input, fbdump, display, bp_fault, dumpram;
   uint32_t mouse_snoop_ms = MOUSE_SNOOP_NS / 1000000;
-  bool mouse_rel = false, dma_model = false, gc_model = false;
+  bool mouse_rel = false, dma_model = false, gc_model = false, scsi_model = false;
   uint64_t control = 0xa0050000ULL;   /* the BD address of the axi_is_the_worst slave (Kodiak's) */
   try {
     po::options_description desc("Options");
@@ -510,6 +514,7 @@ int main(int argc, char *argv[]) {
       ("mouse-rel", po::bool_switch(&mouse_rel), "--display: send the pointer's motion as ADB moves, open loop (a guest without the Mac OS RawMouse global, e.g. Rhapsody)")
       ("dma-check", po::bool_switch(&g_dma_check), "--mac: snoop each inbound DMA line again 20 ms after it landed; report lines whose bytes went back to their pre-DMA values (a stale copy written back)")
       ("dma-model", po::bool_switch(&dma_model), "--mac: Curio's DBDMA channel is the board model's (mac_dbdma.cc), not the PL's engine")
+      ("scsi-model", po::bool_switch(&scsi_model), "--mac: Curio's 53C94 is the board model's (mac_scsi.cc), not the PL's; implied by --dma-model and --gc-model")
       ("gc-model", po::bool_switch(&gc_model), "--mac: Grand Central's interrupt controller is the board model's, not the PL's")
       ("bp-fault", po::value<std::string>(&bp_fault), "freeze on a fault at this pc (hex) and dump the retire ring at exit (trace bits only)")
       ("control", po::value<uint64_t>(&control), "physical address of the S00_AXI registers")
@@ -635,6 +640,7 @@ int main(int argc, char *argv[]) {
   for(uint32_t r : {(uint32_t)WIN_DB_ANS_LO, (uint32_t)WIN_DB_ANS_HI, (uint32_t)WIN_DB_ANS_SEQ,
 		    (uint32_t)WIN_DB_CONS, (uint32_t)REG_EXT_IRQ, (uint32_t)REG_VRAM_WIDE,
 		    (uint32_t)REG_VRAM_BASE, (uint32_t)REG_SNOOP_SEQ, (uint32_t)REG_DMA_CMD,
+		    (uint32_t)REG_SCSI_CTL, (uint32_t)REG_SCSI_ANS,
 		    (uint32_t)REG_GC_BASE, (uint32_t)REG_GC_CMD}) {
     g_d->write32(r, 0);
   }
@@ -695,6 +701,42 @@ int main(int argc, char *argv[]) {
     }
     g_mac->gc_rtl->op(gc_rtl_t::OP_MASK, 0);
   }
+  if(g_mac and not (dma_model or gc_model or scsi_model)) {
+    scsi_hw_t hw;
+    hw.cmd = [](uint32_t data, uint32_t cmd) {
+      g_d->write32(REG_DMA_DATA, data);
+      g_d->write32(REG_DMA_CMD, cmd);
+    };
+    hw.ack = []() {
+      return g_d->read32(REG_SCSI_ACK) >> 1;
+    };
+    hw.ack_data = []() {
+      return g_d->read32(REG_SCSI_ACK_DATA);
+    };
+    hw.req = []() {
+      return g_d->read32(REG_SCSI_REQ);
+    };
+    hw.ans = [](uint32_t v) {
+      g_d->write32(REG_SCSI_ANS, v);
+    };
+    hw.ctl = [](uint32_t v) {
+      g_d->write32(REG_SCSI_CTL, v);
+    };
+    hw.stat = [](int i) {
+      return g_d->read32(REG_DMA_STAT[i]);
+    };
+    hw.in = dram + WIN_STG_PA + DMA_STG_IN;
+    hw.out = dram + WIN_STG_PA + DMA_STG_OUT;
+    g_mac->curio_scsi_rtl(hw);
+    const uint64_t t = mono_ns();
+    while(g_mac->curio_scsi->busy()) {
+      g_mac->curio_scsi->step();
+      if(mono_ns() - t > 100000000ULL) {
+	fprintf(stderr, "kansas_arm: no 53C94 in this bitstream (--scsi-model runs without it)\n");
+	return 1;
+      }
+    }
+  }
   uint32_t bp_ctl = 0;
   if(not bp_fault.empty()) {
     g_d->write32(REG_BP_PC, static_cast<uint32_t>(std::stoul(bp_fault, nullptr, 16)));
@@ -737,6 +779,19 @@ int main(int argc, char *argv[]) {
     if(g_mac) {
       mac_tick(t0);
     }
+    if(g_mac and g_mac->curio_scsi) {
+      scsi_rtl_t *c = g_mac->curio_scsi;
+      (void)c->target();
+      c->step();
+      scsi_rtl_t::next_t n = c->next(&win);
+      while(n == scsi_rtl_t::WAIT) {   /* (a few reads: it waits for nothing) */
+	n = c->next(&win);
+      }
+      if(n == scsi_rtl_t::NACK) {
+	win_nack_held(&win, g_d->read32(REG_WIN_HELD));
+	continue;
+      }
+    }
     if(not win_service_one(&win)) {
       continue;
     }
@@ -766,6 +821,13 @@ int main(int argc, char *argv[]) {
 	 static_cast<unsigned long long>(win.reads), static_cast<unsigned long long>(win.bad_records),
 	 static_cast<unsigned long long>(win.nacks));
   if(g_mac) {
+    if(g_mac->curio_scsi) {
+      const scsi_rtl_t *c = g_mac->curio_scsi;
+      printf("kansas_arm: 53C94: %llu register accesses from the window, %llu requests to the targets, %llu bytes in, %llu out, %llu register quads\n",
+	     static_cast<unsigned long long>(c->n_accs), static_cast<unsigned long long>(c->n_reqs),
+	     static_cast<unsigned long long>(c->n_in), static_cast<unsigned long long>(c->n_out),
+	     static_cast<unsigned long long>(c->n_quads));
+    }
     if(g_mac->curio_rtl) {
       const dbdma_rtl_t *r = g_mac->curio_rtl;
       printf("kansas_arm: DBDMA engine: %llu commands, %llu bytes in, %llu out, %llu register quads\n",

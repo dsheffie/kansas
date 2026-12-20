@@ -30,6 +30,14 @@
 // guest memory.  OUTPUT: the engine copies the buffer to OUT_PA when the command
 // starts.  All memory goes through dma_snoop_shim, so a command is done only
 // when its last write is visible to the CPU.
+//
+// With dev_hw the device is RTL (ncr53c94.sv, DBDMA_RTL_PLAN.md 2c).  The
+// register writes come from reg_* (the same ops; done when the write has taken
+// effect) and the bytes from the device port, one a cycle, so op 44 and the
+// staging buffers are not used; of the ARM's ops only 48 is left.  The
+// device's DREQ is status bit 5, taken between commands.  in_want / out_want:
+// the channel would move bytes;  quiet: nothing more happens here until
+// something outside changes, and every byte taken has reached memory.
 // -----------------------------------------------------------------------------
 module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
 		      parameter logic [31:0] OUT_PA  = 32'h1ec00000,
@@ -46,6 +54,22 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
    output logic [31:0]          stat4,
    output logic [31:0]          stat5,
    output logic                 irq,        // an interrupt condition is met: a pulse
+   /* the RTL device's side (dev_hw) */
+   input  logic                 dev_hw,
+   input  logic                 reg_valid,  // a register write, held until reg_done
+   input  logic [7:0]           reg_op,
+   input  logic [31:0]          reg_data,
+   output logic                 reg_done,
+   input  logic                 dev_drq,
+   input  logic                 in_valid,   // a byte from the device
+   input  logic [7:0]           in_byte,
+   output logic                 in_ready,
+   input  logic                 out_ready,  // a byte to the device
+   output logic                 out_valid,
+   output logic [7:0]           out_byte,
+   output logic                 in_want,
+   output logic                 out_want,
+   output logic                 quiet,
    /* memory (dma_snoop_shim's upstream port): held until mem_rsp_valid */
    output logic                 mem_req_valid,
    output logic [`PA_WIDTH-1:0] mem_req_addr,
@@ -87,7 +111,12 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
       S_QWB    = 5'd13,   /* LOAD_QUAD: the value into the descriptor's cmdDep */
       S_FIN    = 5'd14,   /* command end: wait, branch, interrupt */
       S_WB     = 5'd15,   /* res_count / xferStatus write-back */
-      S_BLOCK  = 5'd16
+      S_BLOCK  = 5'd16,
+      /* the RTL device */
+      S_DEV_IN  = 5'd17,  /* gather its bytes ... */
+      S_DEV_WR  = 5'd18,  /* ... and write the line */
+      S_DEV_RD  = 5'd19,  /* read a line ... */
+      S_DEV_OUT = 5'd20   /* ... and hand it out */
    } state_t;
 
    state_t        r_state, n_state;
@@ -123,6 +152,10 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
    logic [16:0]   r_mb, n_mb;             /* staging offset: the same low 4 bits */
    logic [15:0]   r_mn, n_mn;             /* bytes left */
    logic [127:0]  r_line, n_line;
+   /* the RTL device */
+   logic [15:0]   r_dmask, n_dmask;       /* the bytes of r_line gathered */
+   logic [3:0]    r_dwait, n_dwait;       /* cycles the device has had nothing to do */
+   logic          r_regop, n_regop;       /* the op is reg_*'s */
 
    wire w_active = r_stat[ACTIVE] & !r_stat[DEAD];
    wire w_is_in = (r_cmd == CMD_INPUT_MORE) | (r_cmd == CMD_INPUT_LAST);
@@ -143,15 +176,23 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
 
    /* a wait / branch / interrupt field's condition: 0 never, 1 if the selected
     * status bits match, 2 if they do not, 3 always */
-   function automatic logic sel_cond(input logic [1:0] f, input logic [7:0] s, input logic [15:0] sel);
+   function automatic logic sel_cond(input logic [1:0] f, input logic [7:0] s, input logic [15:0] mv);
       logic t_m;
-      t_m = ((s & sel[15:8]) == (sel[7:0] & sel[15:8]));
+      t_m = ((s & mv[15:8]) == (mv[7:0] & mv[15:8]));
       sel_cond = (f == 2'd0) ? 1'b0 : (f == 2'd1) ? t_m : (f == 2'd2) ? !t_m : 1'b1;
    endfunction // sel_cond
 
    wire w_wait = (r_cmd != CMD_STOP) & sel_cond(r_bits[1:0], r_stat[7:0], r_wt_sel);
    wire w_branch = (r_cmd != CMD_STOP) & sel_cond(r_bits[3:2], r_stat[7:0], r_br_sel);
    wire w_int = (r_cmd != CMD_STOP) & sel_cond(r_bits[5:4], r_stat[7:0], r_int_sel);
+
+   wire w_cmd = (cmd[31:8] != r_seq);
+   wire w_in = w_want & w_is_in;
+   wire w_out = w_want & !w_is_in;
+   /* a command stalled on its wait condition goes on when that clears */
+   wire w_unstall = w_active & !r_stat[PAUSE] & r_busy & (r_len == 16'd0) & !w_wait;
+   wire [127:0] w_dbyte = {120'd0, in_byte} << {r_addr[3:0], 3'd0};
+   wire [15:0] w_dlane = 16'd1 << r_addr[3:0];
 
    /* the mover's chunk: to the end of the line or of the bytes */
    wire [4:0] w_to_eol = 5'd16 - {1'b0, r_ma[3:0]};
@@ -203,6 +244,12 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
 	n_mb = r_mb;
 	n_mn = r_mn;
 	n_line = r_line;
+	n_dmask = r_dmask;
+	n_dwait = r_dwait;
+	n_regop = r_regop;
+	reg_done = 1'b0;
+	in_ready = 1'b0;
+	out_valid = 1'b0;
 	mem_req_valid = 1'b0;
 	mem_req_addr = 'd0;
 	mem_req_opcode = 5'd4;
@@ -211,7 +258,9 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
 	case(r_state)
 	  S_IDLE:
 	    begin
-	       if(cmd[31:8] != r_seq)
+	       n_dmask = 16'd0;
+	       n_dwait = 4'd0;
+	       if(w_cmd)
 		 begin
 		    n_seq = cmd[31:8];
 		    n_op = cmd[7:0];
@@ -220,6 +269,37 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
 		    n_newx = 1'b0;
 		    n_state = S_OP;
 		 end
+	       else if(dev_hw)
+		 begin
+		    if(dev_drq != r_stat[5])
+		      begin
+			 n_stat[7:0] = {2'd0, dev_drq, 5'd0};
+		      end
+		    else if(reg_valid & !r_regop)
+		      begin
+			 n_regop = 1'b1;
+			 n_op = reg_op;
+			 n_data = reg_data;
+			 n_state = S_OP;
+		      end
+		    else if(r_regop)
+		      begin
+			 reg_done = 1'b1;
+			 n_regop = 1'b0;
+		      end
+		    else if(w_unstall)
+		      begin
+			 n_state = S_FIN;
+		      end
+		    else if(w_in & in_valid)
+		      begin
+			 n_state = S_DEV_IN;
+		      end
+		    else if(w_out & out_ready)
+		      begin
+			 n_state = S_DEV_RD;
+		      end
+		 end // if (dev_hw)
 	    end
 	  S_OP:
 	    begin
@@ -407,7 +487,7 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
 			 n_len = r_req;
 			 n_busy = 1'b1;
 			 n_newx = 1'b1;
-			 n_state = w_is_in ? S_BLOCK : S_OUT_RD;
+			 n_state = (w_is_in | dev_hw) ? S_BLOCK : S_OUT_RD;
 		      end
 		 end
 	       else if((r_cmd == CMD_STORE_QUAD) | (r_cmd == CMD_LOAD_QUAD))
@@ -556,6 +636,69 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
 		    n_state = r_flush ? S_CTL2 : S_RUN;
 		 end
 	    end
+	  S_DEV_IN:
+	    begin
+	       in_ready = 1'b1;
+	       n_ma = r_addr;       /* the line is r_dmask's: any address in it */
+	       if(in_valid)
+		 begin
+		    n_line = (r_line & ~({120'd0, 8'hff} << {r_addr[3:0], 3'd0})) | w_dbyte;
+		    n_dmask = r_dmask | w_dlane;
+		    n_dwait = 4'd0;
+		    n_addr = r_addr + 32'd1;
+		    n_len = r_len - 16'd1;
+		    n_res = r_res - 16'd1;
+		    n_state = ((r_addr[3:0] == 4'd15) | (r_len == 16'd1)) ? S_DEV_WR : S_DEV_IN;
+		 end
+	       else
+		 begin
+		    /* a pause in the stream: what came goes to memory */
+		    n_dwait = r_dwait + 4'd1;
+		    n_ma = r_ma;
+		    if((r_dwait == 4'd7) | reg_valid)
+		      begin
+			 n_state = (r_dmask == 16'd0) ? S_IDLE : S_DEV_WR;
+		      end
+		 end
+	    end
+	  S_DEV_WR:
+	    begin
+	       mem_req_valid = is_ram(r_ma);
+	       mem_req_addr = ddr_line(r_ma);
+	       mem_req_opcode = 5'd7;
+	       mem_req_mask = r_dmask;
+	       if(mem_rsp_valid | !mem_req_valid)
+		 begin
+		    n_state = (r_len == 16'd0) ? S_RUN : S_IDLE;
+		 end
+	    end
+	  S_DEV_RD:
+	    begin
+	       mem_req_valid = is_ram(r_addr) | is_rom(r_addr);
+	       mem_req_addr = ddr_line(r_addr);
+	       if(mem_rsp_valid | !mem_req_valid)
+		 begin
+		    n_line = mem_req_valid ? mem_rsp_load_data : {128{1'b1}};
+		    n_state = S_DEV_OUT;
+		 end
+	    end
+	  S_DEV_OUT:
+	    begin
+	       out_valid = 1'b1;
+	       if(out_ready)
+		 begin
+		    n_dwait = 4'd0;
+		    n_addr = r_addr + 32'd1;
+		    n_len = r_len - 16'd1;
+		    n_res = r_res - 16'd1;
+		    n_state = (r_len == 16'd1) ? S_RUN : (r_addr[3:0] == 4'd15) ? S_IDLE : S_DEV_OUT;
+		 end
+	       else
+		 begin
+		    n_dwait = r_dwait + 4'd1;
+		    n_state = ((r_dwait == 4'd15) | reg_valid) ? S_IDLE : S_DEV_OUT;
+		 end
+	    end
 	  S_BLOCK:
 	    begin
 	       n_to_ctl1 = 1'b0;
@@ -602,6 +745,9 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
 	     r_mb <= 17'd0;
 	     r_mn <= 16'd0;
 	     r_line <= 128'd0;
+	     r_dmask <= 16'd0;
+	     r_dwait <= 4'd0;
+	     r_regop <= 1'b0;
 	  end
 	else
 	  begin
@@ -635,6 +781,9 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
 	     r_mb <= n_mb;
 	     r_mn <= n_mn;
 	     r_line <= n_line;
+	     r_dmask <= n_dmask;
+	     r_dwait <= n_dwait;
+	     r_regop <= n_regop;
 	  end
      end // always_ff
 
@@ -649,5 +798,10 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
    assign stat3 = r_ptr;
    assign stat4 = r_addr;
    assign stat5 = r_arg;
+
+   assign out_byte = 8'(r_line >> {r_addr[3:0], 3'd0});
+   assign in_want = w_in;
+   assign out_want = w_out;
+   assign quiet = w_quiet & !w_cmd & !reg_valid & !r_regop & (dev_drq == r_stat[5]) & !w_unstall & !r_quad;
 
 endmodule // dbdma_engine

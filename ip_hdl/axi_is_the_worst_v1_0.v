@@ -689,7 +689,10 @@ module axi_is_the_worst_v1_0 #
     *   write 0x0F / 0x0D     : arm_snoop line, then seq (read 0x30 : done seq)
     *   write 0x35 (storm_ctrl) : [0] vram_wide (Control's wide mode)
     *   write 0x36 (storm_base) : vram_base (Control's BAR 2; 0 = not yet set)
-    *   write 0x38 / 0x37     : Curio's DBDMA engine (dbdma_engine.sv): cmd_data, then cmd
+    *   write 0x18 / 0x19     : Curio's SCSI (curio_scsi.sv): ctl {hw, present[7:0]}; the targets' answer
+    *   read 0x35             : its request to the targets
+    *   write 0x38 / 0x37     : its register path, or the DBDMA engine (dbdma_engine.sv): cmd_data, then cmd
+    *   read 0x24 / 0x3E      : the register path's ack (bits [31:1]: bit 0 reads 0) / its load's data
     *   read 0x22, 0x23, 0x38, 0x39, 0x3C, 0x3D : its stat0 .. stat5
     *   read 0x20 / 0x21      : window prod / {pend, pend_seq}
     *   read 0x2a / 0x2b      : cycle counter */
@@ -716,8 +719,6 @@ module axi_is_the_worst_v1_0 #
       .snoop_req_ack(w_snoop_req_ack),
       .snoop_done(w_snoop_done)
       );
-   assign w_storm_count = 32'd0;
-
    kansas_soc
      kansassoc0 (
 		 .clk(s00_axi_aclk),
@@ -838,6 +839,11 @@ module axi_is_the_worst_v1_0 #
 		 .win_pend(w_gio_pend),
 		 .win_pend_seq(w_gio_pend_seq),
 		 .vram_base(w_storm_base),
+		 .scsi_ctl(w_ring_tx_cons),
+		 .scsi_ans(w_ring_rx_prod),
+		 .scsi_req(w_storm_count),
+		 .scsi_ack(w_ext_flush_cycles),
+		 .scsi_ack_data(w_enet_rx_nbdp),
 		 .dma_cmd_data(w_storm_sleep),
 		 .dma_cmd(w_storm_mask),
 		 .dma_stat0(w_vdma_stat0),
@@ -874,11 +880,7 @@ module axi_is_the_worst_v1_0 #
    assign w_putchar_fifo_empty = 1'b1;
    assign w_putchar_fifo_wptr = 4'd0;
    assign w_putchar_fifo_rptr = 4'd0;
-   assign w_ring_tx_cons = 32'd0;
-   assign w_ring_rx_prod = 32'd0;
    assign w_ext_flush_stat = 32'd0;
-   assign w_ext_flush_cycles = 32'd0;
-   assign w_enet_rx_nbdp = 32'd0;
    assign w_op             = 7'd0;
    assign w_op2            = 7'd0;
    assign w_branch_pc      = 32'd0;

@@ -9,7 +9,7 @@
 //   the ARM (gc_rtl.hh): cmd = {seq, op}, done once when seq changes
 //      0 raise / 1 drop the level bits in cmd_data     2 mask = cmd_data
 //      3 the clear register = cmd_data                 4 events = cmd_data
-//   the RTL devices: raise, a pulse per bit (as op 0)
+//   the RTL devices: raise and drop, a pulse per bit (as ops 0 and 1)
 //   the CPU: sel, for a register kansas_soc decodes here (DBDMA_RTL_PLAN.md 2b:
 //      only while the ARM has served every window record, so the order with the
 //      accesses the ARM serves is the CPU's)
@@ -30,6 +30,7 @@ module gc_intc
    output logic [31:0]  levels,
    /* the RTL devices */
    input  logic [31:0]  raise,
+   input  logic [31:0]  drop,
    /* the CPU: one 4-byte register */
    input  logic         sel,
    input  logic         store,
@@ -101,8 +102,8 @@ module gc_intc
 	/* the CPU's clear waits for every record, so never meets the ARM's */
 	t_clr = w_cpu_clr | (w_cmd & (cmd[7:0] == OP_CLEAR));
 	t_clr_val = w_cpu_clr ? r_wdata : cmd_data;
-	n_events = n_events | (raise & ~n_levels);
-	n_levels = n_levels | raise;
+	n_events = n_events | (raise & ~n_levels) | (n_mask[31] ? (drop & n_levels) : 32'd0);
+	n_levels = (n_levels | raise) & ~drop;
 	t_dma = {21'd0, t_clr_val[10:0]};
 	if(t_clr)
 	  begin

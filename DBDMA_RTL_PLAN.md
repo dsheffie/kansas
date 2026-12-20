@@ -263,6 +263,114 @@ Tests (2026-12-19):
 * **Done when** a testbench matches 2a on random traffic, co-sim matches over a
   DR2 boot, and DR2, Mac OS 7.5.3 and NetBSD boot on the FPGA.
 
+Contract for 2c (written 2026-12-19, before the RTL):
+
+* **Blocks.**  `rtl/ncr53c94.sv` is the chip and its end of the bus;
+  `rtl/dbdma_engine.sv` gains a device port; `rtl/curio_regs.sv` is the register
+  path of both.  `scsi_hw` (an ARM-written bit) selects them.  With it 0 the
+  bitstream is phase 1's: chip on the ARM, engine run by op 44 (`--scsi-model`).
+* **One queue for both sets of registers.**  Accesses to the chip (GC + 0x10000,
+  one byte) and to channel 0 (GC + 0x8000, one word) are decoded in the SoC by
+  2b's rule, only while the window is drained.  Stores go into one short queue and
+  take effect in order.
+  * A **store** completes when it enters the queue and waits for nothing.  If the
+    queue is full it is a window record instead, and the ARM passes it on.
+  * A **load** is served only when the queue is empty and the last store has taken
+    effect, in a fixed number of cycles.  Otherwise it is answered "retry" at once,
+    as a NACKed window load is, so the L2 can take the engine's snoop.
+  * The ARM's own accesses (window records, register quads) enter the same queue.
+* **Deadlock rule**, checked with Murphi before the RTL: the CPU's uncached store
+  never waits for the engine, and its load is retried rather than held while the
+  engine may need a snoop.
+* **DREQ/DACK: a byte a cycle** between the chip's FIFO and the engine's line
+  buffer.  The bus runs at a byte per 100 ns (10 cycles), so neither side needs a
+  rotator.  DREQ is channel status bit 5, applied when the engine is between
+  commands, as the reference's callback does.
+* **Data before its interrupt.**  The chip ends a command only when the engine has
+  written the bytes it took and the write is visible.  The chip's interrupt is a
+  wire into `gc_intc` (bit 0x0c; that block gains a `drop` input).
+* **The mailbox.**  The chip keeps the bus: arbitration, selection, phase, ATN,
+  ACK and the length of a message or CDB.  It asks the ARM only when the target has
+  to decide:
+
+  | Request | When | The ARM's answer |
+  |---|---|---|
+  | SELECT {id, atn} | the target is in the present mask | phase, count |
+  | NEXT {n, atn} | the phase's bytes are used up: the CDB or message is sent, the data moved, STATUS taken, MESSAGE IN acknowledged | phase, count |
+  | RESET | SCSI bus reset | none |
+
+  `count` bytes are staged (IN buffer) before an answer with an input phase, and
+  the bytes the chip sent are staged (OUT buffer) before the request.  A request
+  and its answer carry a sequence number; a reset drops the one outstanding.
+* **No time limit on the ARM.**  An absent target times out in the chip with no
+  request at all.  A present one never times out, however slow the ARM is, so
+  blocked storage cannot make a disk vanish.
+* **Same targets.**  `somerset/scsi_rtl.hh` is the ARM side, one source for
+  kansas_arm, the testbench and kansas_core.  It is device 7 on the existing
+  `scsi_bus_t` and uses the model's own `scsi_port_t`.
+
+What the testbench has to cover, and what is not supported:
+
+* Select with ATN3, and Transfer Pad in every phase, DMA and not: supported, and
+  in the random traffic.
+* A target that disconnects mid transfer: supported where the target decides, at
+  the end of a staged chunk; the ARM may stage fewer bytes than the CDB asked for
+  and then go bus free.  The target cannot leave in the middle of a chunk.
+* **Parity errors: not supported.**  Nothing on this bus can produce one: the bytes
+  come from memory.  The 2a model never sets the status bit either; it reads 0.
+* Not supported, as in 2a: target mode, reselection, synchronous transfer.
+
+2c as built (2026-12-19; differences from the contract, and what it took):
+
+* **The path from the window.**  The ARM puts a window store into the RTL's queue
+  before it consumes the record, so no direct access can pass it.  A window load of
+  a Curio register is read only once that queue is empty (`ack[24]`), and from then
+  on it is not NACKed (`win_hold`): reading the interrupt status clears it, so a
+  NACK after the read would lose it.  `scsi_rtl_t::next()` is this rule, shared by
+  kansas_arm and kansas_core.
+* **Register quads** of a device register stay the ARM's: request bit 17 says one
+  is waiting, op 48 answers it.  The bench has them in its channel programs.
+* **DREQ is a level** in ChannelStatus.  The model's callback shows only its edges.
+* AXI: write 0x18 ctl {hw, present}, 0x19 the answer; read 0x35 the request, 0x24
+  the ack (one bit up: bit 0 of that register reads 0), 0x3E a load's data.
+* `--scsi-model` (kansas_arm, kansas_core) keeps the chip in C++; `--dma-model` and
+  `--gc-model` imply it.  kansas_core's `--ff` runs the ISS on until the chip is idle.
+
+Faults the bench found in the **model** (mac_53c94.cc), fixed there: a target that
+left as a Transfer command began left the chip in its transfer state; Command
+Complete never ended if it began with the FIFO full; Flush during a transfer did not
+ask the channel for more; a command's end did not wait for what the channel could
+still move; a pad of a CDB's last byte latched the phase before the target decided.
+
+Faults it found in the **RTL**: Transfer Pad took bytes while the staging line was
+still being read, so a later phase could get the old line.
+
+**Tests.**  `tb/scsi_tb SEED STEPS`: registers, FIFO, channel, memory, interrupts,
+select timeout and the targets' data against the model after each step, and guest
+memory at the cycle the interrupt rises.
+* 300 seeds x 12000 steps pass (500-799).  They cover mid-transfer disconnects, ATN3,
+  PAD, register quads, late targets and select timeouts.  A command that would start
+  on top of a running one (possible only when an interrupt was left unread) is left
+  out: the chip does not define it, and the model and the RTL differ there.
+* Planted bugs: 11 of 12 caught; the twelfth changes nothing a program can see.
+* The model was changed for this, so its reference boots were repeated: Mac OS 7.5.3
+  (CD and disk) and DR2 give the same log, CDB by CDB, and the same screen.
+* `tb/soc_dir/run.sh`: random programs of chip, channel and Grand Central accesses on
+  the whole SoC against the ISS: 12 seeds x 4 window settings pass.
+* Co-sim (kansas_core) with SCSI through the RTL, 12M instructions a window, some with
+  NACKs and snoops: DR2, Mac OS 7.5.3 and NetBSD pass.  The checker takes device loads
+  from the RTL, so this shows the OS's progress and coherence, not the chip's values;
+  scsi_tb checks those.  No OS window has a register quad in it.
+* Mac OS takes about twice the exceptions with the chip in the SoC, for the same I/O.
+  Its driver polls the status 33 times and then waits for an interrupt; a poll is 23
+  cycles here and about 200 through the ARM, so the poll gives up far more often.
+  No interrupt-status read came back empty in either run.
+* FPGA build `kansas_scsi.bit` (not loaded yet): WNS +0.108 ns, LUTs 87.1% (was
+  85.3%), no latches.
+
+**Left for 2c:** the board: DR2, Mac OS 7.5.3 and NetBSD boots, with `--scsi-model`
+as the A/B.  kansas_arm compiles and links on the host only.
+
 Slow storage still stalls the ARM's main loop after this; disk I/O on its own
 thread in kansas_arm is separate work.
 

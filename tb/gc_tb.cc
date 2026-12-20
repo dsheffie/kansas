@@ -59,15 +59,16 @@ struct cpu_t {
 };
 static cpu_t c1, c2;   /* a cycle after sel (it acts), and the next (done) */
 
-/* a cycle: at most one ARM operation, one device pulse, one CPU access */
-static void cycle(bool raise, const cpu_t &cpu) {
+/* a cycle: at most one ARM operation, a pulse per RTL device, one CPU access */
+static void cycle(uint32_t raise, uint32_t drop, const cpu_t &cpu) {
   tb->clk = 0;
   const bool arm = not ops.empty();
   if(arm) {
     tb->cmd_data = ops.front().first;
     tb->cmd = ops.front().second;
   }
-  tb->raise = raise ? 1 : 0;
+  tb->raise = raise;
+  tb->drop = drop;
   tb->sel = cpu.v;
   tb->store = cpu.st;
   tb->regno = cpu.regno;
@@ -81,13 +82,15 @@ static void cycle(bool raise, const cpu_t &cpu) {
     ref_op(ops.front().first, ops.front().second);
     ops.pop_front();
   }
-  if(raise) {
-    b0->gc_irq(1, true);
+  for(uint32_t b = 1; b != 0; b <<= 1) {
+    if((raise | drop) & b) {
+      b0->gc_irq(b, (raise & b) != 0);
+    }
   }
   if(c1.v and c1.st) {
     b0->st(GC + 0x20 + 4 * c1.regno, 4, __builtin_bswap32(c1.data));
   }
-  n_same += (arm + raise + c1.v) > 1;
+  n_same += (arm + (raise != 0) + (drop != 0) + c1.v) > 1;
   tb->clk = 1;
   tb->eval();
   ++cyc;
@@ -114,7 +117,7 @@ static void cycle(bool raise, const cpu_t &cpu) {
   n_irq += tb->irq;
 }
 static void idle() {
-  cycle(false, cpu_t());
+  cycle(0, 0, cpu_t());
 }
 static void drain() {
   while(not ops.empty() or c1.v or c2.v) {
@@ -253,7 +256,10 @@ int main(int argc, char *argv[]) {
       c.data = rnd_bits();
       ++n_cpu;
     }
-    cycle(rnd(8) == 0, c);
+    /* the DMA channel's pulse, and the 53C94's level: one edge or the other */
+    const uint32_t edge = (rnd(6) == 0) ? 0x1000u : 0;
+    const bool up = rnd(2);
+    cycle(((rnd(8) == 0) ? 1u : 0u) | (up ? edge : 0), up ? 0 : edge, c);
   }
   printf("PASS: seed %u, %llu cycles, %llu levels (%llu passed a waiting one), %llu window accesses, %llu CPU accesses, %llu cycles with two or more, pin up %llu\n",
 	 seed, static_cast<unsigned long long>(cyc), static_cast<unsigned long long>(n_lvl),

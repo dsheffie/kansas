@@ -23,11 +23,12 @@
 //   everything else               the ARM window (arm_window.sv): a 16-byte
 //                                   record per access in the staging ring,
 //                                   stores posted, loads held for the answer
-// Curio's DBDMA channel is RTL too (dbdma_engine.sv), a second master on lane 0,
-// run by the ARM: its registers stay window accesses, so they keep their order
-// with the 53C94's (the L2 holds an uncached store until it is answered and
-// takes no snoop meanwhile, so a store held for that order could deadlock the
-// engine's own snoops).
+// Curio's SCSI is RTL too (curio_scsi.sv: the 53C94 and its DBDMA channel), a
+// second master on lane 0; the targets are the ARM's.  Its registers are decoded
+// here while the window is drained.  The L2 takes no snoop while it holds an
+// uncached access, so none may wait for the engine: a store is queued and a load
+// behind a queued store is retried (DBDMA_RTL_PLAN.md, formal/curio_mmio.m).
+// With scsi_ctl[8] = 0 the chip is the board model's and the ARM runs the engine.
 // The window's staging writes are lane 1.  The board model returns all ones
 // for an unmapped access, so there is no bus error; a load the ARM NACKs (to
 // snoop the caches for a DMA) is answered retry and re-issued by the L2.  The ARM
@@ -71,7 +72,12 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    /* ---- the frame buffer decode, set by the ARM from the board model ---- */
    input logic [31:0] 	 vram_base;
    input logic 		 vram_wide;
-   /* ---- Curio's DBDMA channel (dbdma_engine.sv), run by the ARM ---- */
+   /* ---- Curio's SCSI (curio_scsi.sv): dma_cmd is its register path's, or the engine's ---- */
+   input logic [31:0] 	 scsi_ctl;           /* {23'd0, the 53C94 is the RTL's, the IDs present[7:0]} */
+   input logic [31:0] 	 scsi_ans;           /* the targets' answer ... */
+   output logic [31:0] 	 scsi_req;           /* ... to this (ncr53c94.sv) */
+   output logic [31:0] 	 scsi_ack;
+   output logic [31:0] 	 scsi_ack_data;
    input logic [31:0] 	 dma_cmd_data;
    input logic [31:0] 	 dma_cmd;
    output logic [31:0] 	 dma_stat0;
@@ -88,10 +94,12 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    output logic [31:0] 	 gc_mask;
    output logic [31:0] 	 gc_levels;
 `ifdef VERILATOR
-   output logic 	 gc_cpu_done;        /* a register access served by gc_intc: */
-   output logic 	 gc_cpu_store;
-   output logic [1:0] 	 gc_cpu_reg;
-   output logic [31:0] 	 gc_cpu_rdata;
+   output logic 	 dev_cpu_done;       /* a register access served by gc_intc or curio_scsi: */
+   output logic 	 dev_cpu_store;
+   output logic [31:0] 	 dev_cpu_addr;       /* its line, the lanes, and what each word of it read */
+   output logic [15:0] 	 dev_cpu_mask;
+   output logic [31:0] 	 dev_cpu_rdata;
+   output logic [31:0] 	 dev_cpu_retries;    /* loads curio_scsi has answered "retry" */
    output logic 	 mem_req_dma;        /* lane 0's access is the DBDMA engine's */
 `endif
 
@@ -143,8 +151,20 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    logic r_drained;
    wire [3:0] w_gc_word = {(c_req_mask == 16'hf000), (c_req_mask == 16'h0f00),
 			   (c_req_mask == 16'h00f0), (c_req_mask == 16'h000f)};
-   wire w_gc_hit = w_is_win & w_lo4g & (gc_base != 32'd0) & (c_req_addr[31:4] == {gc_base[31:17], 13'd2}) &
-	(|w_gc_word) & r_drained;
+   wire w_is_gc = w_is_win & w_lo4g & (gc_base != 32'd0) & (c_req_addr[31:17] == gc_base[31:17]);
+   wire w_gc_hit = w_is_gc & (c_req_addr[16:4] == 13'd2) & (|w_gc_word) & r_drained;
+   /* Curio, by the same rule: the 53C94 (GC + 0x10000, a byte register every 16
+    * bytes) and channel 0 (GC + 0x8000 .. 0x801b, whole words) */
+   wire w_sc_chip = (c_req_addr[16:8] == 9'h100) & (c_req_mask == 16'h0001);
+   wire w_sc_ch = (c_req_addr[16:5] == 12'h400) & (|w_gc_word) & !(c_req_addr[4] & w_gc_word[3]);
+   wire [1:0] w_word = {(w_gc_word[3] | w_gc_word[2]), (w_gc_word[3] | w_gc_word[1])};
+   wire [31:0] w_wdata = w_gc_word[3] ? c_req_store_data[127:96] :
+	       w_gc_word[2] ? c_req_store_data[95:64] :
+	       w_gc_word[1] ? c_req_store_data[63:32] : c_req_store_data[31:0];
+   wire w_c_st = (c_req_opcode == 5'd7);
+   wire w_sc_room, w_sc_sel, w_sc_done, w_sc_retry, w_scsi_irq;
+   wire [31:0] w_sc_rdata;
+   wire w_sc_hit = w_is_gc & (w_sc_chip | w_sc_ch) & scsi_ctl[8] & r_drained & (!w_c_st | w_sc_room);
    wire w_gc_sel, w_gc_done, w_gc_irq;
    wire [31:0] w_gc_rdata;
 
@@ -159,6 +179,8 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    wire w_drop_sel = c_req_valid & w_rom_st & !r_drop_busy;
    logic r_gc_busy;
    logic n_gc_busy;
+   logic r_sc_busy;
+   logic n_sc_busy;
    logic r_win_busy;
    logic n_win_busy;
 
@@ -196,7 +218,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
 	       (VRAM_DDR | {10'd0, w_vram_ddr});
 
    // =====================================================================
-   //  Curio's DBDMA channel: the engine's accesses are made coherent by
+   //  Curio's SCSI: its accesses (but the staging buffers') are made coherent by
    //  dma_snoop_shim (Henry's) and share lane 0 with the core, 3 turns to 1
    //  in the core's favor.  Its addresses are DDR offsets already.
    // =====================================================================
@@ -217,19 +239,35 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    wire [`PA_WIDTH-1:0] w_l0_addr;
    wire w_dma_irq;
 
-   dbdma_engine #(.ROM_DDR(ROM_DDR)) u_dbdma
+   curio_scsi #(.ROM_DDR(ROM_DDR)) u_curio
      (
       .clk(clk),
       .reset(reset),
+      .hw(scsi_ctl[8]),
+      .present(scsi_ctl[7:0]),
+      .room(w_sc_room),
+      .sel(w_sc_sel),
+      .store(w_c_st),
+      .chip(w_sc_chip),
+      .regno(w_sc_chip ? {1'b0, c_req_addr[7:4]} : {c_req_addr[4], w_word, 2'd0}),
+      .wdata(w_wdata),
+      .done(w_sc_done),
+      .retry(w_sc_retry),
+      .rdata(w_sc_rdata),
       .cmd_data(dma_cmd_data),
       .cmd(dma_cmd),
+      .ack(scsi_ack),
+      .ack_data(scsi_ack_data),
+      .req(scsi_req),
+      .ans(scsi_ans),
       .stat0(dma_stat0),
       .stat1(dma_stat1),
       .stat2(dma_stat2),
       .stat3(dma_stat3),
       .stat4(dma_stat4),
       .stat5(dma_stat5),
-      .irq(w_dma_irq),
+      .dma_irq(w_dma_irq),
+      .scsi_irq(w_scsi_irq),
       .mem_req_valid(w_e_req_valid),
       .mem_req_addr(w_e_req_addr),
       .mem_req_opcode(w_e_req_opcode),
@@ -316,7 +354,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    //  at once, a load when the ARM answers); busy clears the cycle after,
    //  when the core drops the request.
    // =====================================================================
-   wire w_win_sel = c_req_valid & w_is_win & !w_gc_hit & !r_win_busy & !r_gc_busy;
+   wire w_win_sel = c_req_valid & w_is_win & !w_gc_hit & !w_sc_hit & !r_win_busy & !r_gc_busy & !r_sc_busy;
    wire w_win_done;
    wire w_win_retry;
    wire [127:0] w_win_rdata;
@@ -375,11 +413,14 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
      end // always_ff
 
    // =====================================================================
-   //  Grand Central's interrupt controller.  Curio's DBDMA channel is wired
-   //  in (bit 0); the engine's pulse comes after its last write is visible.
+   //  Grand Central's interrupt controller.  Curio is wired in: its DBDMA
+   //  channel (bit 0) and the 53C94 (bit 12, a level, so both its edges).  Both
+   //  come after the last write is visible.
    //  busy clears the cycle after done, as the window's.
    // =====================================================================
-   assign w_gc_sel = c_req_valid & w_gc_hit & !r_win_busy & !r_gc_busy;
+   assign w_gc_sel = c_req_valid & w_gc_hit & !r_win_busy & !r_gc_busy & !r_sc_busy;
+   assign w_sc_sel = c_req_valid & w_sc_hit & !r_win_busy & !r_gc_busy & !r_sc_busy;
+   logic r_scsi_irq;
 
    gc_intc u_gc_intc
      (
@@ -390,13 +431,12 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
       .events(gc_events),
       .mask(gc_mask),
       .levels(gc_levels),
-      .raise({31'd0, w_dma_irq}),
+      .raise({19'd0, (w_scsi_irq & !r_scsi_irq), 11'd0, w_dma_irq}),
+      .drop({19'd0, (!w_scsi_irq & r_scsi_irq), 12'd0}),
       .sel(w_gc_sel),
-      .store(c_req_opcode == 5'd7),
-      .regno({(w_gc_word[3] | w_gc_word[2]), (w_gc_word[3] | w_gc_word[1])}),
-      .wdata(w_gc_word[3] ? c_req_store_data[127:96] :
-	     w_gc_word[2] ? c_req_store_data[95:64] :
-	     w_gc_word[1] ? c_req_store_data[63:32] : c_req_store_data[31:0]),
+      .store(w_c_st),
+      .regno(w_word),
+      .wdata(w_wdata),
       .done(w_gc_done),
       .rdata(w_gc_rdata),
       .irq(w_gc_irq)
@@ -414,6 +454,15 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
 	  begin
 	     n_gc_busy = 1'b0;
 	  end
+	n_sc_busy = r_sc_busy;
+	if(w_sc_sel)
+	  begin
+	     n_sc_busy = 1'b1;
+	  end
+	else if(w_sc_done)
+	  begin
+	     n_sc_busy = 1'b0;
+	  end
      end // always_comb
 
    always_ff @(posedge clk)
@@ -421,37 +470,49 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
 	if(reset)
 	  begin
 	     r_gc_busy <= 1'b0;
+	     r_sc_busy <= 1'b0;
+	     r_scsi_irq <= 1'b0;
 	     r_drained <= 1'b0;
 	  end
 	else
 	  begin
 	     r_gc_busy <= n_gc_busy;
+	     r_sc_busy <= n_sc_busy;
+	     r_scsi_irq <= w_scsi_irq;
 	     r_drained <= win_drained;
 	  end
      end // always_ff
 
 `ifdef VERILATOR
-   logic r_gc_store;
-   logic [1:0] r_gc_reg;
+   logic r_dev_store;
+   logic [31:0] r_dev_addr;
+   logic [15:0] r_dev_mask;
+   logic [31:0] r_retries;
    always_ff @(posedge clk)
      begin
-	if(w_gc_sel)
+	if(w_gc_sel | w_sc_sel)
 	  begin
-	     r_gc_store <= (c_req_opcode == 5'd7);
-	     r_gc_reg <= {(w_gc_word[3] | w_gc_word[2]), (w_gc_word[3] | w_gc_word[1])};
+	     r_dev_store <= w_c_st;
+	     r_dev_addr <= c_req_addr[31:0];
+	     r_dev_mask <= c_req_mask;
 	  end
+	r_retries <= reset ? 32'd0 : (r_retries + {31'd0, (w_sc_done & w_sc_retry)});
      end // always_ff
-   assign gc_cpu_done = w_gc_done;
-   assign gc_cpu_store = r_gc_store;
-   assign gc_cpu_reg = r_gc_reg;
-   assign gc_cpu_rdata = w_gc_rdata;
+   assign dev_cpu_done = w_gc_done | (w_sc_done & !w_sc_retry);
+   assign dev_cpu_store = r_dev_store;
+   assign dev_cpu_addr = r_dev_addr;
+   assign dev_cpu_mask = r_dev_mask;
+   assign dev_cpu_rdata = w_gc_done ? w_gc_rdata : w_sc_rdata;
+   assign dev_cpu_retries = r_retries;
 `endif
 
-   assign c_rsp_valid = w_c_mem_rsp | w_win_done | r_drop_done | w_gc_done;
-   /* a NACKed window load (arm_window.sv): the L2 re-issues it */
-   assign c_rsp_retry = w_win_done & w_win_retry;
+   assign c_rsp_valid = w_c_mem_rsp | w_win_done | r_drop_done | w_gc_done | w_sc_done;
+   /* a NACKed window load (arm_window.sv), or a Curio load behind a queued
+    * store: the L2 re-issues it */
+   assign c_rsp_retry = (w_win_done & w_win_retry) | (w_sc_done & w_sc_retry);
    assign c_rsp_load_data = w_win_done ? w_win_rdata :
-			    w_gc_done ? {4{w_gc_rdata}} : mem_rsp_load_data;
+			    w_gc_done ? {4{w_gc_rdata}} :
+			    w_sc_done ? {4{w_sc_rdata}} : mem_rsp_load_data;
 
 `ifdef VERILATOR
    /* what the window cannot carry: an atomic (SPARC's ldstub/swap; PowerPC
