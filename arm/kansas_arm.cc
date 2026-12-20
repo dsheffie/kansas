@@ -34,8 +34,8 @@
  *     to DDR and snooped again (a copy the core fetched meanwhile); a read
  *     waits until its lines have been snooped.  A snoop waits for the L2, which
  *     cannot take it while the core waits on a held window load: that load is
- *     NACKed (win_nack_held), and re-issued by the L2 after the snoop.  The
- *     interrupt output is written only once the queue is empty;
+ *     NACKed (win_nack_held), and re-issued by the L2 after the snoop.  A
+ *     device's interrupt is raised (gc_rtl.hh) only once the queue is empty;
  *   - --display: the screen and ADB input on an X display (x_display.cc,
  *     kansas_vnc.sh).  The mouse is steered closed loop on the Mac's RawMouse
  *     (0x82c), which the ARM re-reads from DDR after snooping its line every
@@ -61,6 +61,7 @@
 #include "sysboard.hh"
 #include "win_service.h"
 #include "dbdma_rtl.hh"
+#include "gc_rtl.hh"
 #include "interpret.hh"
 #include "mac_board.hh"
 #include "x_display.hh"
@@ -75,7 +76,10 @@ enum {
   REG_SNOOP_SEQ = 0x0d, REG_SNOOP_LINE = 0x0f,   /* write: arm_snoop line pa[35:4], then seq */
   REG_SNOOP_DONE = 0x30,   /* read : arm_snoop's done seq */
   REG_WIN_HELD = 0x21,     /* read : the window's held load, {pend, recno} */
-  REG_EXT_IRQ = 0x2a,      /* write : [0] the board's interrupt output */
+  REG_EXT_IRQ = 0x2a,      /* write : [0] the board's interrupt output (--gc-model) */
+  REG_GC_BASE = 0x1a,      /* write : Grand Central's BAR 0 (0 = unset) */
+  REG_GC_DATA = 0x1b, REG_GC_CMD = 0x1c,   /* write : its interrupt controller (gc_rtl.hh) */
+  REG_GC_STAT = 0x31,      /* read : its events; 0x32 mask, 0x33 levels */
   REG_VRAM_WIDE = 0x35,    /* write : [0] Control's wide mode */
   REG_VRAM_BASE = 0x36,    /* write : Control's BAR 2 (0 = unset) */
   REG_DMA_CMD = 0x37, REG_DMA_DATA = 0x38,   /* write : Curio's DBDMA engine (dbdma_rtl.hh) */
@@ -436,6 +440,9 @@ static void mac_tick(uint64_t t0) {
   if(g_dma_check) {
     dma_check(mono_ns());
   }
+  if(g_mac->gc_rtl) {
+    g_mac->gc_rtl->flush();
+  }
   const uint32_t ni = g_s->ext_int ? 1 : 0, nb = g_mac->soc_vram_base(), nw = g_mac->soc_vram_wide() ? 1 : 0;
   if(ni != irq) {
     g_d->write32(REG_EXT_IRQ, ni);
@@ -484,7 +491,7 @@ static void dump_rtrace() {
 int main(int argc, char *argv[]) {
   std::string kernel, mac_rom, cdr, hd, nvram, input, fbdump, display, bp_fault, dumpram;
   uint32_t mouse_snoop_ms = MOUSE_SNOOP_NS / 1000000;
-  bool mouse_rel = false, dma_model = false;
+  bool mouse_rel = false, dma_model = false, gc_model = false;
   uint64_t control = 0xa0050000ULL;   /* the BD address of the axi_is_the_worst slave (Kodiak's) */
   try {
     po::options_description desc("Options");
@@ -503,6 +510,7 @@ int main(int argc, char *argv[]) {
       ("mouse-rel", po::bool_switch(&mouse_rel), "--display: send the pointer's motion as ADB moves, open loop (a guest without the Mac OS RawMouse global, e.g. Rhapsody)")
       ("dma-check", po::bool_switch(&g_dma_check), "--mac: snoop each inbound DMA line again 20 ms after it landed; report lines whose bytes went back to their pre-DMA values (a stale copy written back)")
       ("dma-model", po::bool_switch(&dma_model), "--mac: Curio's DBDMA channel is the board model's (mac_dbdma.cc), not the PL's engine")
+      ("gc-model", po::bool_switch(&gc_model), "--mac: Grand Central's interrupt controller is the board model's, not the PL's")
       ("bp-fault", po::value<std::string>(&bp_fault), "freeze on a fault at this pc (hex) and dump the retire ring at exit (trace bits only)")
       ("control", po::value<uint64_t>(&control), "physical address of the S00_AXI registers")
       ;
@@ -626,7 +634,8 @@ int main(int argc, char *argv[]) {
   g_d->write32(REG_CONTROL0, 0);
   for(uint32_t r : {(uint32_t)WIN_DB_ANS_LO, (uint32_t)WIN_DB_ANS_HI, (uint32_t)WIN_DB_ANS_SEQ,
 		    (uint32_t)WIN_DB_CONS, (uint32_t)REG_EXT_IRQ, (uint32_t)REG_VRAM_WIDE,
-		    (uint32_t)REG_VRAM_BASE, (uint32_t)REG_SNOOP_SEQ, (uint32_t)REG_DMA_CMD}) {
+		    (uint32_t)REG_VRAM_BASE, (uint32_t)REG_SNOOP_SEQ, (uint32_t)REG_DMA_CMD,
+		    (uint32_t)REG_GC_BASE, (uint32_t)REG_GC_CMD}) {
     g_d->write32(r, 0);
   }
   g_d->write32(REG_RESUME_PC, RESET_PC);
@@ -661,6 +670,30 @@ int main(int argc, char *argv[]) {
 	return 1;
       }
     }
+  }
+  if(g_mac and not gc_model) {
+    gc_hw_t hw;
+    hw.cmd = [](uint32_t data, uint32_t cmd) {
+      g_d->write32(REG_GC_DATA, data);
+      g_d->write32(REG_GC_CMD, cmd);
+    };
+    hw.stat = [](int i) {
+      return g_d->read32(REG_GC_STAT + i);
+    };
+    hw.base = [](uint32_t base) {
+      g_d->write32(REG_GC_BASE, base);
+    };
+    hw.dma_pending = []() {
+      return not g_dma_lines.empty() or (g_mac->curio_rtl and g_mac->curio_rtl->busy());
+    };
+    g_mac->gc_intc_rtl(hw);
+    /* a bitstream without the controller reads 0 (nothing is raised yet) */
+    g_mac->gc_rtl->op(gc_rtl_t::OP_MASK, 0x5aa5c33cu);
+    if(g_mac->gc_rtl->stat(1) != 0x5aa5c33cu) {
+      fprintf(stderr, "kansas_arm: no interrupt controller in this bitstream (--gc-model runs without it)\n");
+      return 1;
+    }
+    g_mac->gc_rtl->op(gc_rtl_t::OP_MASK, 0);
   }
   uint32_t bp_ctl = 0;
   if(not bp_fault.empty()) {

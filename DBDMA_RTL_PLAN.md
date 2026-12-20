@@ -201,6 +201,53 @@ about 100 lines.  The ARM-modeled devices raise their levels through a doorbell;
 the RTL devices wire in directly.  This drops the `mac_tick` `REG_EXT_IRQ` copy.
 It comes before the chip so that the 53C94's interrupt never goes through the ARM.
 
+Contract as built (`rtl/gc_intc.sv`, `somerset/gc_rtl.hh`):
+
+* **One order for everything.**  A 4-byte access to GC + 0x20..0x2c is decoded in
+  the SoC only while the ARM has consumed every window record (`win_drained`);
+  otherwise it is a window record like any other, and the ARM passes it on as an
+  operation.  The ARM writes a record's operations before it consumes the record.
+  So if the CPU reads an interrupt status out of a device and then clears the GC
+  event, the level has already dropped; if it writes a device and then reads GC,
+  the read is served behind the write.  Other sizes always take the window.
+* **No new way to deadlock.**  A register access decoded in the SoC completes in
+  3 cycles and waits for nothing.  One that cannot is a posted store or a NACKable
+  load, as before.
+* **The ARM's operations**, {data, then {seq[23:0], op}}: raise, drop, mask,
+  clear, set events (for `--ff`).  Edges are sent, not a copy of the levels: the
+  CPU's clear drops level bits 10:0 in the controller, so the ARM does not know
+  them.  In one cycle the order is ARM, RTL devices, CPU.
+* **Data before its interrupt.**  A raise waits in `gc_rtl_t` until the DMA queue
+  and the DBDMA engine are empty, as the old ext_irq did.  A drop goes at once,
+  unless a raise of the same bit waits.  The engine's own interrupt is a wire
+  (bit 0), pulsed when its last write is visible.
+* **Bytes.**  The registers are little-endian: bus lanes are the value, no swap.
+* **AXI:** write 0x1a gc_base (0 = not set: all accesses take the window), 0x1b
+  data, 0x1c cmd; read 0x31 events, 0x32 mask, 0x33 levels.  kansas_arm writes and
+  reads back the mask to see that the bitstream has the controller.
+* `--gc-model` (kansas_arm, kansas_core) keeps the C++ controller and `ext_irq`,
+  which the minimal (Linux) board also uses.
+
+Tests (2026-12-19):
+
+* `tb/gc_tb SEED CYCLES`: `gc_intc.sv` under `gc_rtl.hh` against the board model,
+  state, pin and loads compared every cycle.  24 seeds x 3M cycles pass; three
+  planted bugs are caught.
+* A directed whole-SoC test: a fake ROM with 2000 random 53C94 and GC accesses,
+  a hash of everything read compared with the ISS.  12 seeds x 4 window latencies
+  (0 to 400 cycles, NACKs, snoops) match; consuming records too early is caught.
+* `kansas_core` windows of Mac OS, DR2 and NetBSD against `--gc-model`.  The busiest
+  Mac OS window (CD boot, 15M instructions) takes the same 35410 exceptions and the
+  same GC accesses, in 4% fewer cycles at `--win-lat 100`.  The ISS takes interrupts
+  on the RTL's word, so a lockstep PASS does not show that they work: compare the
+  exception counts.
+* Not covered: NetBSD's kernel using the controller (the windows are before it).
+* `--win-lat N` (kansas_core) is new: without it the test's ARM answers at once and
+  no GC access ever takes the window.
+* FPGA build (`kansas_gcintc.bit`, not loaded yet; also the first with somerset
+  97c4100's LSU age matrix): WNS +0.083 ns (was +0.154), LUTs 85.3% (was 84.4%), no
+  latches.  The worst path is in the L1D, not in this.
+
 **2c. The 53C94 in RTL,** a transliteration of 2a:
 
 * Initiator mode only: the DR2 driver disables disconnect, tagged queuing and

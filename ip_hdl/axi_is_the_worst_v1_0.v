@@ -682,7 +682,10 @@ module axi_is_the_worst_v1_0 #
     *   write 0x04 (control)  : [0] reset, [1] resume, [17]-[22], [30], [31] Kodiak's debug bits
     *   write 0x05            : resume_pc (0xfff00100, the reset vector)
     *   write 0x20-0x23       : window ANS_LO, ANS_HI, ANS_SEQ, CONS
-    *   write 0x2a (ext_irq)  : [0] Grand Central's interrupt output
+    *   write 0x2a (ext_irq)  : [0] the interrupt of a board with its own controller
+    *   write 0x1a            : gc_base (Grand Central's BAR 0; 0 = not yet set)
+    *   write 0x1b / 0x1c     : its interrupt controller (gc_intc.sv): cmd_data, then cmd
+    *   read 0x31, 0x32, 0x33 : its events, mask, levels
     *   write 0x0F / 0x0D     : arm_snoop line, then seq (read 0x30 : done seq)
     *   write 0x35 (storm_ctrl) : [0] vram_wide (Control's wide mode)
     *   write 0x36 (storm_base) : vram_base (Control's BAR 2; 0 = not yet set)
@@ -714,9 +717,6 @@ module axi_is_the_worst_v1_0 #
       .snoop_done(w_snoop_done)
       );
    assign w_storm_count = 32'd0;
-   assign w_iommu_ctrl = 32'd0;
-   assign w_iommu_base = 32'd0;
-   assign w_sys_reset_cnt = 32'd0;
 
    kansas_soc
      kansassoc0 (
@@ -846,6 +846,12 @@ module axi_is_the_worst_v1_0 #
 		 .dma_stat3(w_enet_tx_req_seq),
 		 .dma_stat4(w_enet_tx_nbdp),
 		 .dma_stat5(w_enet_rx_arm_seq),
+		 .gc_base(w_ring_scsi_cq_cons),
+		 .gc_cmd_data(w_ring_scsi_rd_beats),
+		 .gc_cmd(w_ring_scsi_rd_seq),
+		 .gc_events(w_iommu_ctrl),
+		 .gc_mask(w_iommu_base),
+		 .gc_levels(w_sys_reset_cnt),
 		 .vram_wide(w_storm_ctrl[0])
 		 );
 

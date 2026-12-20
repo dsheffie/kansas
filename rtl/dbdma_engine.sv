@@ -45,6 +45,7 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
    output logic [31:0]          stat3,
    output logic [31:0]          stat4,
    output logic [31:0]          stat5,
+   output logic                 irq,        // an interrupt condition is met: a pulse
    /* memory (dma_snoop_shim's upstream port): held until mem_rsp_valid */
    output logic                 mem_req_valid,
    output logic [`PA_WIDTH-1:0] mem_req_addr,
@@ -175,6 +176,7 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
 	n_seq = r_seq;
 	n_op = r_op;
 	n_data = r_data;
+	irq = 1'b0;
 	n_irq = r_irq;
 	n_newx = r_newx;
 	n_quad = r_quad;
@@ -327,6 +329,7 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
 		      begin
 			 if(r_stat[ACTIVE])
 			   begin
+			      irq = w_int;
 			      n_irq = r_irq | w_int;
 			      n_busy = 1'b0;
 			      n_quad = 1'b0;
@@ -548,7 +551,8 @@ module dbdma_engine #(parameter logic [31:0] IN_PA   = 32'h1e800000,
 		    n_stat[FLUSH] = 1'b0;
 		    n_stat[BT] = 1'b0;
 		    n_flush = 1'b0;
-		    n_irq = r_irq | (w_int & !r_flush);
+		    irq = w_int & !r_flush;
+		    n_irq = r_irq | irq;
 		    n_state = r_flush ? S_CTL2 : S_RUN;
 		 end
 	    end

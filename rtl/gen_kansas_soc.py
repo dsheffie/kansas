@@ -29,9 +29,10 @@ NEW = ['mem_req_valid', 'mem_req_addr', 'mem_req_store_data', 'mem_req_opcode', 
        'win_cons', 'win_ans_lo', 'win_ans_hi', 'win_ans_seq', 'win_prod', 'win_drained', 'win_pend',
        'win_pend_seq', 'vram_base',
        'dma_cmd_data', 'dma_cmd', 'dma_stat0', 'dma_stat1', 'dma_stat2', 'dma_stat3', 'dma_stat4', 'dma_stat5',
-       '`ifdef VERILATOR', 'mem_req_dma', '`endif', 'vram_wide']
-# the core's snoop port is behind snoop_arb
-SNP = {'snoop_req_valid', 'snoop_req_addr', 'snoop_req_ack', 'snoop_req_wbinv', 'snoop_done'}
+       'gc_base', 'gc_cmd_data', 'gc_cmd', 'gc_events', 'gc_mask', 'gc_levels',
+       '`ifdef VERILATOR', 'mem_req_dma', 'gc_cpu_done', 'gc_cpu_store', 'gc_cpu_reg', 'gc_cpu_rdata', '`endif', 'vram_wide']
+# the core's snoop port is behind snoop_arb, its interrupt behind gc_intc
+OWN = {'snoop_req_valid', 'snoop_req_addr', 'snoop_req_ack', 'snoop_req_wbinv', 'snoop_done', 'ext_irq'}
 print(open(sys.argv[2]).read().split('//@@PORTS@@')[0], end='')
 lines = []
 for p in plist + NEW:
@@ -57,7 +58,7 @@ for p in plist:
     if p.startswith('`'):
         inst.append(p)
     else:
-        inst.append('\t\t.%s(%s),' % (p, ('c_' + p) if p in SNP else p))
+        inst.append('\t\t.%s(%s),' % (p, ('c_' + p) if p in OWN else p))
 for p, w in (('mem_req_valid', 'c_req_valid'), ('mem_req_addr', 'c_req_addr'),
              ('mem_req_store_data', 'c_req_store_data'), ('mem_req_opcode', 'c_req_opcode'),
              ('mem_req_mask', 'c_req_mask'), ('mem_req_uncached', 'c_req_uncached'),

@@ -9,3 +9,5 @@ arm/*.o
 arm/*.d
 tb/dbdma_tb
 tb/obj_dbdma/
+tb/gc_tb
+tb/obj_gc/

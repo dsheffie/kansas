@@ -32,8 +32,10 @@
 // for an unmapped access, so there is no bus error; a load the ARM NACKs (to
 // snoop the caches for a DMA) is answered retry and re-issued by the L2.  The ARM
 // writes vram_base (Control's BAR 2; 0 = not yet set) and vram_wide (Control's
-// wide mode) as the board model changes them, and drives ext_irq (Grand
-// Central's interrupt output).  Everything else is core_l1d_l1i's, under the
+// wide mode) as the board model changes them.  Grand Central's interrupt
+// controller is RTL (gc_intc.sv): the ARM's devices raise their levels by
+// doorbell; ext_irq is the output of a board that has its own (the minimal
+// board, or kansas_arm --gc-model).  Everything else is core_l1d_l1i's, under the
 // same names, so a testbench drives the SoC as it drove the bare core.
 // -----------------------------------------------------------------------------
 `include "machine.vh"
@@ -78,7 +80,18 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    output logic [31:0] 	 dma_stat3;
    output logic [31:0] 	 dma_stat4;
    output logic [31:0] 	 dma_stat5;
+   /* ---- Grand Central's interrupt controller (gc_intc.sv) ---- */
+   input logic [31:0] 	 gc_base;            /* Grand Central's BAR 0; 0 = not yet set, or --gc-model */
+   input logic [31:0] 	 gc_cmd_data;
+   input logic [31:0] 	 gc_cmd;
+   output logic [31:0] 	 gc_events;
+   output logic [31:0] 	 gc_mask;
+   output logic [31:0] 	 gc_levels;
 `ifdef VERILATOR
+   output logic 	 gc_cpu_done;        /* a register access served by gc_intc: */
+   output logic 	 gc_cpu_store;
+   output logic [1:0] 	 gc_cpu_reg;
+   output logic [31:0] 	 gc_cpu_rdata;
    output logic 	 mem_req_dma;        /* lane 0's access is the DBDMA engine's */
 `endif
 
@@ -98,6 +111,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    wire 		 c_snoop_req_ack;
    wire 		 c_snoop_req_wbinv;
    wire 		 c_snoop_done;
+   wire 		 c_ext_irq;
 
    core_l1d_l1i core (
 //@@INST@@
@@ -121,6 +135,18 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    wire w_is_mem = w_is_ram | w_is_rom | w_is_vram;
    wire w_is_win = !w_is_mem;
    wire w_rom_st = w_is_rom & (c_req_opcode == 5'd7);
+   /* Grand Central's interrupt registers (GC + 0x20 .. 0x2c), one whole word:
+    * served by gc_intc when the ARM has served every window record (so an
+    * earlier access to a device has had its effect on the levels), by the
+    * window otherwise, behind those records.  r_drained is a cycle old: a
+    * record just queued still has r_win_busy up then */
+   logic r_drained;
+   wire [3:0] w_gc_word = {(c_req_mask == 16'hf000), (c_req_mask == 16'h0f00),
+			   (c_req_mask == 16'h00f0), (c_req_mask == 16'h000f)};
+   wire w_gc_hit = w_is_win & w_lo4g & (gc_base != 32'd0) & (c_req_addr[31:4] == {gc_base[31:17], 13'd2}) &
+	(|w_gc_word) & r_drained;
+   wire w_gc_sel, w_gc_done, w_gc_irq;
+   wire [31:0] w_gc_rdata;
 
    // =====================================================================
    //  Lane 0: one request at a time, as on the core's bus; the response
@@ -131,6 +157,10 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    logic r_drop_done;
    logic n_drop_done;
    wire w_drop_sel = c_req_valid & w_rom_st & !r_drop_busy;
+   logic r_gc_busy;
+   logic n_gc_busy;
+   logic r_win_busy;
+   logic n_win_busy;
 
    always_comb
      begin
@@ -185,6 +215,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    wire [`PA_WIDTH-1:0] w_dsnp_req_addr;
    wire w_c_mem_rsp, w_d_mem_rsp;
    wire [`PA_WIDTH-1:0] w_l0_addr;
+   wire w_dma_irq;
 
    dbdma_engine #(.ROM_DDR(ROM_DDR)) u_dbdma
      (
@@ -198,6 +229,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
       .stat3(dma_stat3),
       .stat4(dma_stat4),
       .stat5(dma_stat5),
+      .irq(w_dma_irq),
       .mem_req_valid(w_e_req_valid),
       .mem_req_addr(w_e_req_addr),
       .mem_req_opcode(w_e_req_opcode),
@@ -284,9 +316,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    //  at once, a load when the ARM answers); busy clears the cycle after,
    //  when the core drops the request.
    // =====================================================================
-   logic r_win_busy;
-   logic n_win_busy;
-   wire w_win_sel = c_req_valid & w_is_win & !r_win_busy;
+   wire w_win_sel = c_req_valid & w_is_win & !w_gc_hit & !r_win_busy & !r_gc_busy;
    wire w_win_done;
    wire w_win_retry;
    wire [127:0] w_win_rdata;
@@ -344,10 +374,84 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
 	  end
      end // always_ff
 
-   assign c_rsp_valid = w_c_mem_rsp | w_win_done | r_drop_done;
+   // =====================================================================
+   //  Grand Central's interrupt controller.  Curio's DBDMA channel is wired
+   //  in (bit 0); the engine's pulse comes after its last write is visible.
+   //  busy clears the cycle after done, as the window's.
+   // =====================================================================
+   assign w_gc_sel = c_req_valid & w_gc_hit & !r_win_busy & !r_gc_busy;
+
+   gc_intc u_gc_intc
+     (
+      .clk(clk),
+      .reset(reset),
+      .cmd_data(gc_cmd_data),
+      .cmd(gc_cmd),
+      .events(gc_events),
+      .mask(gc_mask),
+      .levels(gc_levels),
+      .raise({31'd0, w_dma_irq}),
+      .sel(w_gc_sel),
+      .store(c_req_opcode == 5'd7),
+      .regno({(w_gc_word[3] | w_gc_word[2]), (w_gc_word[3] | w_gc_word[1])}),
+      .wdata(w_gc_word[3] ? c_req_store_data[127:96] :
+	     w_gc_word[2] ? c_req_store_data[95:64] :
+	     w_gc_word[1] ? c_req_store_data[63:32] : c_req_store_data[31:0]),
+      .done(w_gc_done),
+      .rdata(w_gc_rdata),
+      .irq(w_gc_irq)
+      );
+   assign c_ext_irq = ext_irq | w_gc_irq;
+
+   always_comb
+     begin
+	n_gc_busy = r_gc_busy;
+	if(w_gc_sel)
+	  begin
+	     n_gc_busy = 1'b1;
+	  end
+	else if(w_gc_done)
+	  begin
+	     n_gc_busy = 1'b0;
+	  end
+     end // always_comb
+
+   always_ff @(posedge clk)
+     begin
+	if(reset)
+	  begin
+	     r_gc_busy <= 1'b0;
+	     r_drained <= 1'b0;
+	  end
+	else
+	  begin
+	     r_gc_busy <= n_gc_busy;
+	     r_drained <= win_drained;
+	  end
+     end // always_ff
+
+`ifdef VERILATOR
+   logic r_gc_store;
+   logic [1:0] r_gc_reg;
+   always_ff @(posedge clk)
+     begin
+	if(w_gc_sel)
+	  begin
+	     r_gc_store <= (c_req_opcode == 5'd7);
+	     r_gc_reg <= {(w_gc_word[3] | w_gc_word[2]), (w_gc_word[3] | w_gc_word[1])};
+	  end
+     end // always_ff
+   assign gc_cpu_done = w_gc_done;
+   assign gc_cpu_store = r_gc_store;
+   assign gc_cpu_reg = r_gc_reg;
+   assign gc_cpu_rdata = w_gc_rdata;
+`endif
+
+   assign c_rsp_valid = w_c_mem_rsp | w_win_done | r_drop_done | w_gc_done;
    /* a NACKed window load (arm_window.sv): the L2 re-issues it */
    assign c_rsp_retry = w_win_done & w_win_retry;
-   assign c_rsp_load_data = w_win_done ? w_win_rdata : mem_rsp_load_data;
+   assign c_rsp_load_data = w_win_done ? w_win_rdata :
+			    w_gc_done ? {4{w_gc_rdata}} : mem_rsp_load_data;
 
 `ifdef VERILATOR
    /* what the window cannot carry: an atomic (SPARC's ldstub/swap; PowerPC

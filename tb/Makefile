@@ -68,7 +68,7 @@ endif
 
 .PHONY : all clean
 
-all: kansas_core dbdma_tb
+all: kansas_core dbdma_tb gc_tb
 
 $(SF_LIB):
 	$(MAKE) -C $(SF_BUILD)
@@ -105,7 +105,15 @@ obj_dbdma/Vdbdma_engine__ALL.a : $(RTL)/dbdma_engine.sv $(SOM)/machine.vh
 dbdma_tb : dbdma_tb.cc $(SOM)/dbdma_rtl.hh $(TB_OBJ) obj_dbdma/Vdbdma_engine__ALL.a $(SF_LIB)
 	$(CXX) $(CXXFLAGS) -Iobj_dbdma $< $(TB_OBJ) obj_dbdma/Vdbdma_engine__ALL.a $(SF_LIB) $(LIBS) -o $@
 
+# gc_tb: gc_intc.sv against the board model's interrupt controller (random)
+obj_gc/Vgc_intc__ALL.a : $(RTL)/gc_intc.sv
+	$(VERILATOR) -cc $< --top-module gc_intc --Mdir obj_gc
+	$(MAKE) OPT_FAST="-O3 -flto" -C obj_gc -f Vgc_intc.mk
+
+gc_tb : gc_tb.cc $(SOM)/gc_rtl.hh $(TB_OBJ) obj_gc/Vgc_intc__ALL.a $(SF_LIB)
+	$(CXX) $(CXXFLAGS) -Iobj_gc $< $(TB_OBJ) obj_gc/Vgc_intc__ALL.a $(SF_LIB) $(LIBS) -o $@
+
 -include $(OBJ:.o=.d) $(TB_OBJ:.o=.d)
 
 clean:
-	rm -rf kansas_core dbdma_tb $(OBJ) $(TB_OBJ) $(OBJ:.o=.d) $(TB_OBJ:.o=.d) obj_kansas obj_dbdma
+	rm -rf kansas_core dbdma_tb gc_tb $(OBJ) $(TB_OBJ) $(OBJ:.o=.d) $(TB_OBJ:.o=.d) obj_kansas obj_dbdma obj_gc
