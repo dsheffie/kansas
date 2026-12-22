@@ -402,6 +402,9 @@ module axi_is_the_worst_v1_0 #
    wire [31:0]  w_scsi_dbg;          // shim debug viz (AXI PMU readback)
    // ---- ENET shim state: henry_soc publishes tx_req/rx_arm for debug readback ----
    wire [31:0]  w_enet_tx_req_seq, w_enet_tx_nbdp, w_enet_rx_arm_seq, w_enet_rx_nbdp;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   wire [31:0] w_ext_flush_stat;     // S00_AXI read 0x25
+   wire [31:0] w_ext_flush_cycles;   // S00_AXI read 0x24
    axi_is_the_worst_v1_0_S00_AXI # ( .C_S_AXI_DATA_WIDTH(C_S00_AXI_DATA_WIDTH), .C_S_AXI_ADDR_WIDTH(C_S00_AXI_ADDR_WIDTH))
    axi_is_the_worst_v1_0_S00_AXI_inst (
 				       .controlreg(w_controlreg),
@@ -426,9 +429,9 @@ module axi_is_the_worst_v1_0 #
 				       .rvstatus(w_rvstatus),
 				       .states(w_states),
 				       .sgi_mode(w_sgi_mode),				       
-				       .epc(w_epc64),
+				       .epc(w_epc),
 				       .status_reg(w_status_reg),
-				       .badvaddr(w_badvaddr64),
+				       .badvaddr(w_badvaddr),
 				       .wf_epc(w_wf_epc),
 				       .wf_badv(w_wf_badv),
 				       .wf_stat(w_wf_stat),
@@ -481,7 +484,7 @@ module axi_is_the_worst_v1_0 #
 				       .l1d_cache_hits(64'd0),
 				       .l2_cache_accesses(64'd0),
 				       .l2_cache_hits(64'd0),
-				       /*.l2_early_accesses(w_l2_early_accesses), */
+				       .l2_early_accesses(w_l2_early_accesses),
 				       .branch_faults('d0),
 				       .axi_busy(w_axi_busy),				       
 				       .dram_req_cnt(w_txn_cnt),
@@ -660,8 +663,6 @@ module axi_is_the_worst_v1_0 #
 
    
    
-   wire [31:0] w_ext_flush_stat;     // S00_AXI read 0x25
-   wire [31:0] w_ext_flush_cycles;   // S00_AXI read 0x24
    /* Kansas, the somerset Power Macintosh 8600 SoC (kansas_soc.sv): the
     * somerset core and its caches, with a physical-address decode in front of
     * M00.  RAM, the ROM image and Control's VRAM go out on lane 0; kansas_soc
