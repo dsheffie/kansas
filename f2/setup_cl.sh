@@ -58,6 +58,9 @@ if grep -q 'import "DPI-C"' "$OUT"; then
   echo "setup_cl: a DPI import reached the netlist" >&2
   exit 1
 fi
+# sv2v drops begin/end around single statements; XSIM 2025.1 miscompiles some
+# bare ifs (xsim_begin_end.py), so put them back
+python3 "$F2"/xsim_begin_end.py "$OUT"
 
 # KANSAS_F2 selects the F2 memory master inside the wrapper: define it for
 # simulation and synthesis

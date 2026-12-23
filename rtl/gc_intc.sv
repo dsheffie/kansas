@@ -119,10 +119,7 @@ module gc_intc
 		  n_levels = n_levels & ~t_dma;
 	       end
 	  end
-	if(w_cpu_mask)
-	  begin
-	     n_mask = r_wdata;
-	  end
+	n_mask = w_cpu_mask ? r_wdata : n_mask;
 	n_rdata = (r_regno == 2'd0) ? (r_events & r_mask) :
 		  (r_regno == 2'd1) ? r_mask :
 		  (r_regno == 2'd2) ? 32'd0 :
