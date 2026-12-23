@@ -85,7 +85,8 @@ enum {
   REG_VRAM_BASE = 0x36,    /* write : Control's BAR 2 (0 = unset) */
   REG_DMA_CMD = 0x37, REG_DMA_DATA = 0x38,   /* write : Curio's DBDMA engine (dbdma_rtl.hh), or its
 					      * SCSI's register path (scsi_rtl.hh) */
-  REG_SCSI_CTL = 0x18, REG_SCSI_ANS = 0x19,   /* write : {the 53C94 is the PL's, IDs}; the targets' answer */
+  REG_SCSI_CTL = 0x18, REG_SCSI_ANS = 0x19,   /* write : {sound out is the PL's, the 53C94 is the PL's, IDs}; the targets' answer */
+  REG_SND_STAT = 0x25,     /* read : sound out (gc_sound.sv): {capture bytes written[31:4], rate code, a quad was asked for} */
   REG_SCSI_REQ = 0x35, REG_SCSI_ACK = 0x24, REG_SCSI_ACK_DATA = 0x3e,   /* read (the ack one bit up) */
 };
 static const uint32_t CTRL_RESET = 1u << 0, CTRL_RESUME = 1u << 1;
@@ -413,6 +414,35 @@ static bool map_guest(sparse_mem *sm, int fd, uint64_t phys_addr) {
 
 /* --mac: the board between records -- its time, its events and input, the
  * DMA, and what it tells the SoC (the interrupt, Control's VRAM BAR and mode) */
+/* --snd-wav: sound out's capture ring (gc_sound.sv), drained into the .wav */
+static const uint32_t SND_CAP_DDR = 0x1d000000u, SND_CAP_SIZE = 16u << 20;
+static uint8_t *g_snd_cap = nullptr;
+static uint32_t g_snd_rd = 0;
+static void snd_drain() {
+  if(g_snd_cap == nullptr) {
+    return;
+  }
+  const uint32_t st = g_d->read32(REG_SND_STAT);
+  const uint32_t wr = st & ~0xfu;
+  if(wr == g_snd_rd) {
+    return;
+  }
+  win_rmb();
+  if((wr - g_snd_rd) > SND_CAP_SIZE) {
+    fprintf(stderr, "kansas_arm: sound capture overran: %u bytes lost\n", wr - g_snd_rd - SND_CAP_SIZE);
+    g_snd_rd = wr - SND_CAP_SIZE;
+  }
+  static uint8_t buf[65536];
+  while(g_snd_rd != wr) {
+    const uint32_t off = g_snd_rd & (SND_CAP_SIZE - 1);
+    uint32_t n = std::min(wr - g_snd_rd, static_cast<uint32_t>(sizeof(buf)));
+    n = std::min(n, SND_CAP_SIZE - off);
+    memcpy(buf, g_snd_cap + off, n);
+    g_mac->snd_wav_put(buf, n, mac_board_t::snd_rate((st >> 1) & 7));
+    g_snd_rd += n;
+  }
+}
+
 static void mac_tick(uint64_t t0) {
   static uint32_t irq = ~0u, vbase = ~0u, vwide = ~0u;
   static uint64_t next_mouse = 0;
@@ -460,6 +490,11 @@ static void mac_tick(uint64_t t0) {
     g_d->write32(REG_VRAM_WIDE, nw);
     vwide = nw;
   }
+  static uint64_t next_snd = 0;
+  if(g_snd_cap and (g_s->icnt >= next_snd)) {
+    snd_drain();
+    next_snd = g_s->icnt + (10000000ull >> 4);   /* every 10 ms */
+  }
 }
 
 /* the retire ring, oldest to newest (the Henry driver's dump_pctrace, axi.cc).
@@ -493,7 +528,8 @@ static void dump_rtrace() {
 }
 
 int main(int argc, char *argv[]) {
-  std::string kernel, mac_rom, cdr, hd, nvram, input, fbdump, display, bp_fault, dumpram;
+  std::string kernel, mac_rom, cdr, hd, nvram, input, fbdump, display, bp_fault, dumpram, snd_wav;
+  bool snd_model = false;
   uint32_t mouse_snoop_ms = MOUSE_SNOOP_NS / 1000000;
   bool mouse_rel = false, dma_model = false, gc_model = false, scsi_model = false;
   uint64_t control = 0xa0050000ULL;   /* the BD address of the axi_is_the_worst slave (Kodiak's) */
@@ -515,6 +551,8 @@ int main(int argc, char *argv[]) {
       ("dma-check", po::bool_switch(&g_dma_check), "--mac: snoop each inbound DMA line again 20 ms after it landed; report lines whose bytes went back to their pre-DMA values (a stale copy written back)")
       ("dma-model", po::bool_switch(&dma_model), "--mac: Curio's DBDMA channel is the board model's (mac_dbdma.cc), not the PL's engine")
       ("scsi-model", po::bool_switch(&scsi_model), "--mac: Curio's 53C94 is the board model's (mac_scsi.cc), not the PL's; implied by --dma-model and --gc-model")
+      ("snd-model", po::bool_switch(&snd_model), "--mac: sound out (AWACS, channel 8) is the board model's, not the PL's (gc_sound.sv); implied by --scsi-model")
+      ("snd-wav", po::value<std::string>(&snd_wav), "--mac: write the sound output as a .wav (the PL's capture ring, or the model's)")
       ("gc-model", po::bool_switch(&gc_model), "--mac: Grand Central's interrupt controller is the board model's, not the PL's")
       ("bp-fault", po::value<std::string>(&bp_fault), "freeze on a fault at this pc (hex) and dump the retire ring at exit (trace bits only)")
       ("control", po::value<uint64_t>(&control), "physical address of the S00_AXI registers")
@@ -587,6 +625,10 @@ int main(int argc, char *argv[]) {
     }
     if(not nvram.empty() and not g_mac->nvram_open(nvram)) {
       fprintf(stderr, "kansas_arm: %s is not an 8KB NVRAM image\n", nvram.c_str());
+      return 1;
+    }
+    if(not snd_wav.empty() and not g_mac->snd_wav_open(snd_wav)) {
+      fprintf(stderr, "kansas_arm: cannot write %s\n", snd_wav.c_str());
       return 1;
     }
     if(not input.empty() and not g_mac->input_open(input)) {
@@ -727,7 +769,12 @@ int main(int argc, char *argv[]) {
     };
     hw.in = dram + WIN_STG_PA + DMA_STG_IN;
     hw.out = dram + WIN_STG_PA + DMA_STG_OUT;
+    hw.snd = not snd_model;
     g_mac->curio_scsi_rtl(hw);
+    if(g_mac->snd_rtl and not snd_wav.empty()) {
+      g_snd_cap = dram + SND_CAP_DDR;
+      g_snd_rd = g_d->read32(REG_SND_STAT) & ~0xfu;
+    }
     const uint64_t t = mono_ns();
     while(g_mac->curio_scsi->busy()) {
       g_mac->curio_scsi->step();
@@ -842,6 +889,8 @@ int main(int argc, char *argv[]) {
 	     static_cast<unsigned long long>(g_dma_chk_changed));
     }
     g_mac->report();
+    snd_drain();
+    g_mac->snd_wav_close();
     if(not fbdump.empty()) {
       g_mac->fb_dump(fbdump.c_str());
     }

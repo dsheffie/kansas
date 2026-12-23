@@ -859,6 +859,7 @@ module axi_is_the_worst_v1_0 #
 		 .gc_events(w_iommu_ctrl),
 		 .gc_mask(w_iommu_base),
 		 .gc_levels(w_sys_reset_cnt),
+		 .snd_status(w_ext_flush_stat),
 		 .vram_wide(w_storm_ctrl[0])
 		 );
 
@@ -881,7 +882,6 @@ module axi_is_the_worst_v1_0 #
    assign w_putchar_fifo_empty = 1'b1;
    assign w_putchar_fifo_wptr = 4'd0;
    assign w_putchar_fifo_rptr = 4'd0;
-   assign w_ext_flush_stat = 32'd0;
    assign w_op             = 7'd0;
    assign w_op2            = 7'd0;
    assign w_branch_pc      = 32'd0;

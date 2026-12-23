@@ -512,7 +512,7 @@ static uint32_t cpu(bool store, bool chip, uint32_t reg, uint32_t v) {
 	arm_poll();
 	clock_tb();
       }
-      rtl->prepare(chip, reg);
+      rtl->prepare(chip ? (0xc0u | reg) : (0x40u | (reg & 0x1c)));
       while(rtl->busy()) {
 	arm_poll();
 	clock_tb();
@@ -522,6 +522,7 @@ static uint32_t cpu(bool store, bool chip, uint32_t reg, uint32_t v) {
     tb->sel = 1;
     tb->store = store;
     tb->chip = chip;
+    tb->snd = 0;
     tb->regno = reg;
     tb->wdata = v;
     clock_tb();
@@ -940,7 +941,7 @@ int main(int argc, char *argv[]) {
   hw.stat = [](int i) -> uint32_t {
     return (i == 0) ? tb->stat0 : (i == 1) ? tb->stat1 : (i == 4) ? tb->stat4 : (i == 5) ? tb->stat5 : 0;
   };
-  rtl = new scsi_rtl_t(b1, bus1, hw);
+  rtl = new scsi_rtl_t(b1, bus1, hw, false);
   settle();
   for(g_step = 0; g_step < n_steps; g_step++) {
     step();

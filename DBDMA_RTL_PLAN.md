@@ -376,6 +376,69 @@ thread in kansas_arm is separate work.
 
 ### Phase 3: the other channels
 
+**Order changed (2026-12-22): sound (channel 8) first.**  MACE is a stub on
+both sides (somerset `mac_mace.hh`: transmits are dropped, receives never
+come), floppy has no drive and MESH only answers its probe, so sound is the
+one channel left with real traffic.  It proves a second RTL channel before the
+idle ones follow.
+
+**3a. Sound: AWACS and channel 8 in RTL (`rtl/gc_sound.sv`).**
+
+* The sink.  Nothing on the board can play sound (the Ultra96 has no codec),
+  and the board model (DingusPPC's server) took the whole queue every 10 ms
+  and dropped it.  The RTL sink takes one 4-byte frame (16-bit stereo) per
+  sample period at the rate AWACS's sound-control register selects, so the
+  driver sees real-time completion.  `ppc_iss --snd-paced` takes rate / 100
+  frames per 10 ms tick, the same rate (the bytes are the same either way).
+* The capture.  The sink also writes every byte it takes to a 16 MB ring at
+  DDR `0x1d000000` (not snooped: dma_snoop_shim's staging test covers
+  0x1d000000 too).  AXI read 0x25 is {bytes written[31:4], rate code[2:0],
+  a register quad was asked for}; `kansas_arm --snd-wav F` drains the ring to
+  a .wav, as `ppc_iss --snd-wav F` does, so a board run's sound can be
+  compared byte for byte with the simulator's (Mac OS 7.5.3's startup chime:
+  207712 bytes at 22050 Hz).
+* Registers.  AWACS (GC + 0x14000, a word every 16 bytes, 0x00 - 0x50) and
+  channel 8 (GC + 0x8800 - 0x881b) are decoded with Curio's and go into
+  Curio's register queue (`curio_regs.sv`), so every PL device register keeps
+  one order and the proof in `formal/curio_mmio.m` still covers it.  Op bit 5
+  is free in every op and marks sound: 0x20 + off a channel 8 store, 0x60 +
+  off a load, 0xa0 + r an AWACS store, 0xe0 + r a load.  The window's records
+  for them go to the RTL through `scsi_rtl.hh` as Curio's do.  Only whole
+  words are decoded; the ISS counts any other access to them (`MAC: ...
+  not one word at a register`), and Mac OS 7.5.3 makes none.
+* Enable: `scsi_ctl[9]`, only with `scsi_ctl[8]` (the ARM's DBDMA command
+  registers are Curio's engine's when the 53C94 is the ARM's).
+  `kansas_arm --snd-model` keeps sound on the ARM.
+* A register quad on channel 8 is not done (a device register LOAD/STORE_QUAD
+  needs the ARM; no sound driver has been seen to use one): it sets the flag
+  in 0x25 and the channel waits.
+* The interrupt: Grand Central bit 8, a pulse, after the last write.
+* Memory: the sound block (engine and capture) and Curio take turns in front
+  of the one dma_snoop_shim.
+
+**3a results (2026-12-22, simulation).**
+* Guests: Mac OS 7.5.3, DR2 and NetBSD 11.1 on `ppc_iss` play only the ROM's
+  startup chime (207712 bytes, 2.36 s at 22050 Hz, the same bytes in all
+  three), and make no AWACS / channel 8 access but whole words.
+* `ppc_iss --snd-paced` captures 88200 bytes per guest second; the bytes equal
+  the burst server's.
+* `kansas_core --mac`: the RTL's capture of the chime is byte-identical to
+  `ppc_iss`'s; with `--checker 1`, 40M instructions from reset match the ISS
+  (the chime running in RTL the whole time, 70480 bytes in 80.5M cycles).
+* `tb/scsi_tb`: 300 seeds x 12000 steps (500-799) still pass.
+* Strict XSIM: 0 errors, 0 warnings.
+
+**3a results (2026-12-22, board, `kansas_snd.bit`, WNS +0.031, LUTs 90.95%).**
+Board dir `~/ppc/kansas_snd`; boots run by `snd_boot.sh` with `--snd-wav`.
+* Mac OS 7.5.3 (hd753_dma.img): reaches the Finder.  That image was not shut
+  down cleanly, so the Finder shows the "not shut down properly" dialog.  The
+  capture is the ROM chime, byte-identical to `ppc_iss`'s, then 50688 more
+  bytes (0.57 s), presumably the dialog's alert; not checked against the ISS.
+* DR2 (hd_dr2_inst.img): login panel at 99 s; capture = the chime, identical.
+* NetBSD 11.1 (ans1122.rom, nva2.bin): sysinst at 459 s; capture = the chime,
+  identical.
+* Linux (simpleImage.somerset.elf): busybox prompt.
+
 * N channel contexts, one mover, round-robin per access (Henry's
   `dma_engine` structure).  Order: MESH (0xa), MACE TX/RX (2/3), floppy (1),
   audio (8).  Audio is periodic and the most timing-sensitive, so it goes last.

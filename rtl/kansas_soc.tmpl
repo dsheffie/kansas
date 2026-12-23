@@ -73,7 +73,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    input logic [31:0] 	 vram_base;
    input logic 		 vram_wide;
    /* ---- Curio's SCSI (curio_scsi.sv): dma_cmd is its register path's, or the engine's ---- */
-   input logic [31:0] 	 scsi_ctl;           /* {23'd0, the 53C94 is the RTL's, the IDs present[7:0]} */
+   input logic [31:0] 	 scsi_ctl;           /* {22'd0, sound is the RTL's (with [8]), the 53C94 is the RTL's, the IDs present[7:0]} */
    input logic [31:0] 	 scsi_ans;           /* the targets' answer ... */
    output logic [31:0] 	 scsi_req;           /* ... to this (ncr53c94.sv) */
    output logic [31:0] 	 scsi_ack;
@@ -93,6 +93,8 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    output logic [31:0] 	 gc_events;
    output logic [31:0] 	 gc_mask;
    output logic [31:0] 	 gc_levels;
+   /* ---- sound out (gc_sound.sv): {capture bytes written[31:4], rate code, a quad was asked for} ---- */
+   output logic [31:0] 	 snd_status;
 `ifdef VERILATOR
    output logic 	 dev_cpu_done;       /* a register access served by gc_intc or curio_scsi: */
    output logic 	 dev_cpu_store;
@@ -160,6 +162,10 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
     * bytes) and channel 0 (GC + 0x8000 .. 0x801b, whole words) */
    wire w_sc_chip = (c_req_addr[16:8] == 9'h100) & (c_req_mask == 16'h0001);
    wire w_sc_ch = (c_req_addr[16:5] == 12'h400) & (|w_gc_word) & !(c_req_addr[4] & w_gc_word[3]);
+   /* sound (gc_sound.sv), with scsi_ctl[9]: AWACS (GC + 0x14000, a word every
+    * 16 bytes, 0x00 - 0x50) and channel 8 (GC + 0x8800 .. 0x881b) */
+   wire w_snd_aw = scsi_ctl[9] & (c_req_addr[16:8] == 9'h140) & (c_req_addr[7:4] <= 4'd5) & w_gc_word[0];
+   wire w_snd_ch = scsi_ctl[9] & (c_req_addr[16:5] == 12'h440) & (|w_gc_word) & !(c_req_addr[4] & w_gc_word[3]);
    wire [1:0] w_word = {(w_gc_word[3] | w_gc_word[2]), (w_gc_word[3] | w_gc_word[1])};
    wire [31:0] w_wdata = w_gc_word[3] ? c_req_store_data[127:96] :
 	       w_gc_word[2] ? c_req_store_data[95:64] :
@@ -167,7 +173,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    wire w_c_st = (c_req_opcode == 5'd7);
    wire w_sc_room, w_sc_sel, w_sc_done, w_sc_retry, w_scsi_irq;
    wire [31:0] w_sc_rdata;
-   wire w_sc_hit = w_is_gc & (w_sc_chip | w_sc_ch) & scsi_ctl[8] & r_drained & (!w_c_st | w_sc_room);
+   wire w_sc_hit = w_is_gc & (w_sc_chip | w_sc_ch | w_snd_aw | w_snd_ch) & scsi_ctl[8] & r_drained & (!w_c_st | w_sc_room);
    wire w_gc_sel, w_gc_done, w_gc_irq;
    wire [31:0] w_gc_rdata;
 
@@ -240,7 +246,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
    wire [`PA_WIDTH-1:0] w_dsnp_req_addr;
    wire w_c_mem_rsp, w_d_mem_rsp;
    wire [`PA_WIDTH-1:0] w_l0_addr;
-   wire w_dma_irq;
+   wire w_dma_irq, w_snd_irq;
 
    curio_scsi #(.ROM_DDR(ROM_DDR)) u_curio
      (
@@ -251,8 +257,9 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
       .room(w_sc_room),
       .sel(w_sc_sel),
       .store(w_c_st),
-      .chip(w_sc_chip),
-      .regno(w_sc_chip ? {1'b0, c_req_addr[7:4]} : {c_req_addr[4], w_word, 2'd0}),
+      .chip(w_sc_chip | w_snd_aw),
+      .snd(w_snd_aw | w_snd_ch),
+      .regno((w_sc_chip | w_snd_aw) ? {1'b0, c_req_addr[7:4]} : {c_req_addr[4], w_word, 2'd0}),
       .wdata(w_wdata),
       .done(w_sc_done),
       .retry(w_sc_retry),
@@ -271,6 +278,8 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
       .stat5(dma_stat5),
       .dma_irq(w_dma_irq),
       .scsi_irq(w_scsi_irq),
+      .snd_irq(w_snd_irq),
+      .snd_status(snd_status),
       .mem_req_valid(w_e_req_valid),
       .mem_req_addr(w_e_req_addr),
       .mem_req_opcode(w_e_req_opcode),
@@ -419,8 +428,8 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
 
    // =====================================================================
    //  Grand Central's interrupt controller.  Curio is wired in: its DBDMA
-   //  channel (bit 0) and the 53C94 (bit 12, a level, so both its edges).  Both
-   //  come after the last write is visible.
+   //  channel (bit 0) and the 53C94 (bit 12, a level, so both its edges); and
+   //  sound out's channel (bit 8).  All come after the last write is visible.
    //  busy clears the cycle after done, as the window's.
    // =====================================================================
    assign w_gc_sel = c_req_valid & w_gc_hit & !r_win_busy & !r_gc_busy & !r_sc_busy;
@@ -436,7 +445,7 @@ module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4M
       .events(gc_events),
       .mask(gc_mask),
       .levels(gc_levels),
-      .raise({19'd0, (w_scsi_irq & !r_scsi_irq), 11'd0, w_dma_irq}),
+      .raise({19'd0, (w_scsi_irq & !r_scsi_irq), 3'd0, w_snd_irq, 7'd0, w_dma_irq}),
       .drop({19'd0, (!w_scsi_irq & r_scsi_irq), 12'd0}),
       .sel(w_gc_sel),
       .store(w_c_st),

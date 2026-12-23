@@ -80,8 +80,9 @@ module dma_snoop_shim
    wire                 w_last_sub = ~w_is64 | (r_sub == 2'd3);
    /* ARM<->device staging (docs/arm-device-protocol.md): PA 0x1e000000-0x1effffff is
     * IP22 reserved GIO space, never mapped by the guest, so the core can never cache
-    * it -- staging accesses skip both snoops */
-   wire w_staging = (up_req_addr[`PA_WIDTH-1:24] == 'h1e);
+    * it -- staging accesses skip both snoops.  Kansas: 0x1d000000 up is sound
+    * out's capture ring (gc_sound.sv), past the guest's RAM, likewise */
+   wire w_staging = (up_req_addr[`PA_WIDTH-1:24] == 'h1e) | (up_req_addr[`PA_WIDTH-1:24] == 'h1d);
 
    always_ff@(posedge clk)
      begin

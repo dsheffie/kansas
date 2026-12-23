@@ -115,7 +115,7 @@ gc_tb : gc_tb.cc $(SOM)/gc_rtl.hh $(TB_OBJ) obj_gc/Vgc_intc__ALL.a $(SF_LIB)
 
 # scsi_tb: the RTL 53C94 and its DMA channel (curio_scsi.sv) against the board
 # model's, mac_53c94.cc on mac_dbdma.cc (random).  Select timeouts are 1/256
-obj_scsi/Vcurio_scsi__ALL.a : $(RTL)/curio_scsi.sv $(RTL)/curio_regs.sv $(RTL)/ncr53c94.sv $(RTL)/dbdma_engine.sv $(SOM)/machine.vh
+obj_scsi/Vcurio_scsi__ALL.a : $(RTL)/curio_scsi.sv $(RTL)/curio_regs.sv $(RTL)/ncr53c94.sv $(RTL)/dbdma_engine.sv $(RTL)/gc_sound.sv $(SOM)/machine.vh
 	$(VERILATOR) -cc $< -y $(RTL) +incdir+$(SOM) -GSEL_DIV=256 --public-flat-rw --top-module curio_scsi --Mdir obj_scsi
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_scsi -f Vcurio_scsi.mk
 

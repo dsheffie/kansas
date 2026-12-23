@@ -1413,7 +1413,7 @@ module axi_is_the_worst_v1_0_S00_AXI #
 	   * flush took, 0x25[31:16] = flushes completed, 0x25[1] = a flush is running.
 	   * Bit 0 of both was a beat-FIFO flag (retired); it reads 0. */
 	  6'h24   : reg_data_out <= {ext_flush_cycles[30:0], 1'b0};
-	  6'h25   : reg_data_out <= {ext_flush_stat[31:16], ext_flush_stat[15:2], ext_flush_stat[0], 1'b0};   // {flushes done, page-drop dirty lines, flush busy, 0}
+	  6'h25   : reg_data_out <= ext_flush_stat;   // Kansas: sound out's status (gc_sound.sv)
 	  6'h26   : reg_data_out <= {12'd0, cur_asid, trace_overflow, dbg_frozen, l2_flush_done, l1i_flush_done, l1d_flush_done, cause};  // bit11=deep-trace overflow, [19:12]=cur_asid
 	  6'h27   : reg_data_out <= dbg_wp_data;  /* was r_last_retire; overloaded for store-value capture */
 	  6'h28   : reg_data_out <= r_insn_cnt[31:0];
