@@ -57,7 +57,11 @@
 #include <map>
 #include <set>
 #include <boost/program_options.hpp>
+#ifdef KANSAS_F2
+#include "f2_pci.hh"
+#else
 #include "driver.hh"
+#endif
 #include "sysboard.hh"
 #include "win_service.h"
 #include "dbdma_rtl.hh"
@@ -570,6 +574,37 @@ int main(int argc, char *argv[]) {
     return -1;
   }
 
+#ifdef KANSAS_F2
+  /* AWS F2 (f2_pci.hh): the registers are the OCL BAR, the DRAM the card DDR
+   * behind PCIS from offset 0; no X display (x_display maps VRAM through /dev/mem) */
+  (void)control;
+  if(not display.empty()) {
+    fprintf(stderr, "kansas_arm: --display is not supported on F2\n");
+    return 1;
+  }
+  uint64_t phys_addr = 0;
+  const std::string bdf = f2_find_bdf();
+  if(bdf.empty()) {
+    fprintf(stderr, "kansas_arm: no F2 CL (PCI %04x:%04x) found; set F2_BDF\n", F2_VENDOR, F2_DEVICE);
+    return 1;
+  }
+  int fd = f2_open(bdf, "resource0");
+  void *ocl = (fd < 0) ? MAP_FAILED : mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if(ocl == MAP_FAILED) {
+    perror("kansas_arm: mapping the OCL BAR");
+    return 1;
+  }
+  close(fd);
+  g_d = new Driver(static_cast<volatile uint32_t*>(ocl));
+  if(g_d->read32(REG_MAGIC) != MAGIC) {
+    fprintf(stderr, "kansas_arm: no core behind %s\n", bdf.c_str());
+    return 1;
+  }
+  fd = f2_open(bdf, "resource4_wc");
+  if(fd < 0) {
+    return 1;
+  }
+#else
   /* the reserved DRAM and the PL's registers */
   uint64_t phys_addr = 0;
   int fd = open("/dev/rv64core_fpga", O_RDWR | O_SYNC);
@@ -588,6 +623,7 @@ int main(int argc, char *argv[]) {
     perror("/dev/mem");
     return 1;
   }
+#endif
   void *v = mmap(nullptr, DRAM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, phys_addr);
   if(v == MAP_FAILED) {
     perror("mmap");
