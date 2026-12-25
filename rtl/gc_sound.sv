@@ -20,7 +20,7 @@
 module gc_sound #(parameter logic [31:0] ROM_DDR = 32'h10000000,
 		  parameter logic [31:0] CAP_PA  = 32'h1d000000,
 		  parameter int          CAP_LG  = 24,
-		  parameter logic [31:0] CLK_HZ  = 32'd100000000)
+		  parameter logic [31:0] CLK_HZ  = 32'(`KANSAS_CLK_MHZ * 1000000))
   (input  logic                 clk,
    input  logic                 reset,
    /* AWACS's registers */

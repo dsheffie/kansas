@@ -45,9 +45,19 @@ done
 # clock-crossing constraints (the template's user timing file is empty)
 cp "$F2"/constraints/cl_timing_user.xdc "$CL/build/constraints/cl_timing_user.xdc"
 
+# KANSAS_CLK_MHZ=<MHz> (default 100): the MMCM clock (cl_kansas.sv) and every
+# clock-derived constant in the SoC (somerset machine.vh TB_DIV, ncr53c94.sv,
+# gc_sound.sv) from one number.  The 12.5 MHz timebase needs a multiple of 12.5 MHz,
+# and the MMCM's 1 GHz VCO divide moves in 1/8 steps.
+: "${KANSAS_CLK_MHZ:=100}"
+if [ $(( KANSAS_CLK_MHZ * 2 % 25 )) -ne 0 ] || [ $(( 8000 % KANSAS_CLK_MHZ )) -ne 0 ]; then
+  echo "setup_cl: KANSAS_CLK_MHZ=$KANSAS_CLK_MHZ: needs a multiple of 12.5 MHz that 1 GHz divides in 1/8 steps (100, 125)" >&2
+  exit 1
+fi
+
 # kansas_soc + somerset -> one Verilog file, the conversion gen_kansas_fpga.sh runs
 : "${SV2V_DEFINES=$(cat "$ROOT/sv2v_defines" 2>/dev/null)}"
-DEFS=""
+DEFS="-DKANSAS_CLK_MHZ=$KANSAS_CLK_MHZ"
 for d in $SV2V_DEFINES; do
   DEFS="$DEFS -D$d"
 done
@@ -65,9 +75,9 @@ python3 "$F2"/xsim_begin_end.py "$OUT"
 # KANSAS_F2 selects the F2 memory master inside the wrapper: define it for
 # simulation and synthesis
 for f in "$CL"/verif/scripts/top.*.f; do
-  sed -i 's/^-define CL_NAME=cl_kansas$/-define CL_NAME=cl_kansas\n-define KANSAS_F2/' "$f"
+  sed -i "s/^-define CL_NAME=cl_kansas\$/-define CL_NAME=cl_kansas\n-define KANSAS_F2\n-define KANSAS_CLK_MHZ=$KANSAS_CLK_MHZ/" "$f"
 done
-sed -i 's/-verilog_define XSDB_SLV_DIS/-verilog_define XSDB_SLV_DIS -verilog_define KANSAS_F2/' \
+sed -i "s/-verilog_define XSDB_SLV_DIS/-verilog_define XSDB_SLV_DIS -verilog_define KANSAS_F2 -verilog_define KANSAS_CLK_MHZ=$KANSAS_CLK_MHZ/" \
   "$CL/build/scripts/synth_cl_kansas.tcl"
 # sh_ddr instantiates the DDR4 controller IP: read it the way cl_mem_perf does (the
 # template leaves every read_ip commented, and XSIM never notices: it uses a DDR model)
@@ -86,4 +96,6 @@ if [ -n "${KANSAS_TEST_ELF:-}" ]; then
   python3 "$F2/verif/mkimg.py" "$KANSAS_TEST_ELF" "$CL/verif/boot"
 fi
 
-echo "setup_cl: $CL ready (kansas @ $(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet || echo '+'), somerset @ $(git -C "$SOM" rev-parse --short HEAD))"
+grep -q "KANSAS_CLK_MHZ=$KANSAS_CLK_MHZ" "$CL/build/scripts/synth_cl_kansas.tcl" || { echo "setup_cl: failed to add KANSAS_CLK_MHZ to the synth script" >&2; exit 1; }
+
+echo "setup_cl: $CL ready at $KANSAS_CLK_MHZ MHz (kansas @ $(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet || echo '+'), somerset @ $(git -C "$SOM" rev-parse --short HEAD))"

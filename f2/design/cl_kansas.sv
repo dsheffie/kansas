@@ -19,7 +19,8 @@
  * mapping and AXI-Lite port play on the Ultra96.  No host interrupts: the
  * host program polls, as kansas_arm does.
  *
- * KANSAS_CLK_MHZ must stay 100 until gc_sound's CLK_HZ follows it. */
+ * KANSAS_CLK_MHZ comes from f2/setup_cl.sh, which gives the SoC's clock-derived
+ * constants (the timebase divide, ncr53c94, gc_sound) the same number. */
 `ifndef KANSAS_CLK_MHZ
  `define KANSAS_CLK_MHZ 100
 `endif

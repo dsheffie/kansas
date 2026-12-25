@@ -29,7 +29,7 @@
 `include "machine.vh"
 module ncr53c94 #(parameter logic [31:0] IN_PA  = 32'h1e800000,
 		  parameter logic [31:0] OUT_PA = 32'h1ec00000,
-		  parameter int CLK_NS  = 10,
+		  parameter int CLK_MHZ = `KANSAS_CLK_MHZ,
 		  parameter int SEL_DIV = 1)      /* the testbench: a shorter select timeout */
   (input  logic                 clk,
    input  logic                 reset,
@@ -79,11 +79,11 @@ module ncr53c94 #(parameter logic [31:0] IN_PA  = 32'h1e800000,
    localparam logic [23:0] CHIP_ID = 24'h0c0000;
 
    localparam int TW = 27;
-   localparam logic [TW-1:0] T_BYTE = TW'(100 / CLK_NS);       /* Fast SCSI, 10 MB/s */
-   localparam logic [TW-1:0] T_RESET = TW'(25000 / CLK_NS);
-   localparam logic [TW-1:0] T_ARB = TW'((800 + 400 + 2400 + 800 + 400) / CLK_NS);
-   localparam logic [TW-1:0] T_SEL0 = TW'(250000000 / (CLK_NS * SEL_DIV));
-   localparam logic [TW-1:0] T_SELU = TW'(8192 * 40 / (CLK_NS * SEL_DIV));   /* x STO x CCF */
+   localparam logic [TW-1:0] T_BYTE = TW'((100 * CLK_MHZ) / 1000);       /* Fast SCSI, 10 MB/s */
+   localparam logic [TW-1:0] T_RESET = TW'(25 * CLK_MHZ);
+   localparam logic [TW-1:0] T_ARB = TW'(((800 + 400 + 2400 + 800 + 400) * CLK_MHZ) / 1000);
+   localparam logic [TW-1:0] T_SEL0 = TW'((250000 * CLK_MHZ) / SEL_DIV);
+   localparam logic [TW-1:0] T_SELU = TW'((8192 * 40 * CLK_MHZ) / (1000 * SEL_DIV));   /* x STO x CCF */
 
    typedef enum logic [3:0] {
       IDLE          = 4'd0,
