@@ -7,6 +7,14 @@
 #define ESCC_A_DATA  (GC_BASE + 0x13030u)   /* MacRISC addressing (mac_escc.cc) */
 #define VIA_BASE     (GC_BASE + 0x16000u)   /* registers every 0x200 */
 #define CURIO_BASE   (GC_BASE + 0x10000u)   /* 53C94, registers every 0x10 */
+#define MESH_BASE    (GC_BASE + 0x18000u)   /* MESH, registers every 0x10 */
+#define CURIO_DMA    (GC_BASE + 0x08000u)   /* DBDMA channel 0 (Curio), little-endian */
+#define GC_INT_EVENTS (GC_BASE + 0x20u)     /* little-endian; events & mask */
+#define GC_INT_MASK   (GC_BASE + 0x24u)
+#define GC_INT_CLEAR  (GC_BASE + 0x28u)
+#define GC_INT_LEVELS (GC_BASE + 0x2cu)
+#define GC_IRQ_CURIO  (1u << 0x0c)
+#define GC_IRQ_MESH   (1u << 0x0d)
 
 static inline void st8(uint32_t a, uint8_t v) {
   *reinterpret_cast<volatile uint8_t *>(a) = v;
@@ -31,6 +39,12 @@ static void pci_cfg_write(uint32_t idsel, uint32_t reg, uint32_t v) {
 static inline uint8_t ld8(uint32_t a) {
   const uint8_t v = *reinterpret_cast<volatile uint8_t *>(a);
   asm volatile("eieio" ::: "memory");
+  return v;
+}
+
+static inline uint32_t ld32_le(uint32_t a) {
+  uint32_t v;
+  asm volatile("lwbrx %0, 0, %1; eieio" : "=r"(v) : "r"(a) : "memory");
   return v;
 }
 
@@ -284,6 +298,8 @@ static uint32_t fnv1a(const uint8_t *p, int n) {
 
 static uint8_t g_buf[8192];
 
+static void test_esp_dma(int disk);
+
 static void test_esp() {
   esp_init();
   stamp();
@@ -408,6 +424,273 @@ static void test_esp() {
       result(bad == 0);
     }
   }
+  test_esp_dma(disk);
+}
+
+/* ---- 53C94 data-in by DMA through Curio's DBDMA channel.  The CPU first dirties the
+ * buffer through its cache: the DMA's snoop must make the sector visible.  ---- */
+enum { DB_CTRL = 0x00, DB_STAT = 0x04, DB_CMDPTR = 0x0c };
+enum { DB_RUN = 0x8000, DB_ACTIVE = 0x0400, DB_DEAD = 0x0800 };
+enum { DB_INPUT_LAST = 3, DB_STOP = 7 };
+static const uint32_t DMA_DESC = 0x00120000u, DMA_BUF = 0x00130000u;
+
+static void st8_ram(uint32_t a, uint8_t v) {
+  *reinterpret_cast<volatile uint8_t *>(a) = v;
+}
+
+static void desc_put(uint32_t a, uint16_t req, uint8_t cmd, uint32_t addr) {
+  st8_ram(a + 0, static_cast<uint8_t>(req));
+  st8_ram(a + 1, static_cast<uint8_t>(req >> 8));
+  st8_ram(a + 2, 0);                 /* no interrupt, branch or wait */
+  st8_ram(a + 3, static_cast<uint8_t>(cmd << 4));
+  for(int i = 0; i < 4; i++) {
+    st8_ram(a + 4 + i, static_cast<uint8_t>(addr >> (8 * i)));
+    st8_ram(a + 8 + i, 0);
+    st8_ram(a + 12 + i, 0);
+  }
+}
+
+static void dcbf_range(uint32_t a, uint32_t n) {
+  for(uint32_t p = a & ~31u; p < a + n; p += 32) {
+    asm volatile("dcbf 0, %0" :: "r"(p) : "memory");
+  }
+  asm volatile("sync" ::: "memory");
+}
+
+/* SCSI status, or <0 as esp_cmd; the data lands at DMA_BUF */
+static int esp_cmd_dma(int id, const uint8_t *cdb, int cdb_len, uint32_t nbytes, uint16_t *xstat) {
+  *xstat = 0;
+  desc_put(DMA_DESC, static_cast<uint16_t>(nbytes), DB_INPUT_LAST, DMA_BUF);
+  desc_put(DMA_DESC + 16, 0, DB_STOP, 0);
+  dcbf_range(DMA_DESC, 32);          /* the channel reads its program from memory */
+  st32_le(CURIO_DMA + DB_CTRL, (static_cast<uint32_t>(DB_RUN | DB_ACTIVE | DB_DEAD) << 16));   /* stop + clear */
+  st32_le(CURIO_DMA + DB_CMDPTR, DMA_DESC);
+  st32_le(CURIO_DMA + DB_CTRL, (static_cast<uint32_t>(DB_RUN) << 16) | DB_RUN);
+  esp_wr(ESP_CMD, C_FLUSH);
+  esp_wr(ESP_DEST, static_cast<uint8_t>(id));
+  for(int i = 0; i < cdb_len; i++) {
+    esp_wr(ESP_FIFO, cdb[i]);
+  }
+  esp_wr(ESP_CMD, C_SELECT);
+  esp_int_t e = esp_wait(TB_WAIT);
+  if(not e.ok or (e.intr & 0x20) or (e.stat & 7) != PH_DATA_IN) {
+    puts_(" select:");
+    print_int(e);
+    return -2;
+  }
+  esp_wr(ESP_TCL, static_cast<uint8_t>(nbytes));
+  esp_wr(ESP_TCM, static_cast<uint8_t>(nbytes >> 8));
+  esp_wr(ESP_CMD, 0x80 | C_XFER);   /* DMA transfer information */
+  e = esp_wait(TB_WAIT);
+  if(not e.ok or not (e.stat & 0x10) or (e.stat & 7) != PH_STATUS) {
+    puts_(" dma xfer:");
+    print_int(e);
+    return -2;
+  }
+  /* the channel finishes its INPUT_LAST and stops */
+  const uint32_t t0 = mftb_lo();
+  uint32_t cs = ld32_le(CURIO_DMA + DB_STAT);
+  while((cs & DB_ACTIVE) and mftb_lo() - t0 < TB_WAIT) {
+    cs = ld32_le(CURIO_DMA + DB_STAT);
+  }
+  dcbf_range(DMA_DESC, 32);
+  *xstat = static_cast<uint16_t>(*reinterpret_cast<volatile uint8_t *>(DMA_DESC + 14) |
+				 (*reinterpret_cast<volatile uint8_t *>(DMA_DESC + 15) << 8));
+  if(cs & (DB_ACTIVE | DB_DEAD)) {
+    puts_(" channel stat ");
+    puthex(cs, 8);
+    return -2;
+  }
+  esp_wr(ESP_CMD, C_ICCS);
+  e = esp_wait(TB_WAIT);
+  const uint8_t status = esp_rd(ESP_FIFO);
+  const uint8_t msg = esp_rd(ESP_FIFO);
+  esp_wr(ESP_CMD, C_MSG_ACC);
+  const esp_int_t d = esp_wait(TB_WAIT);
+  if(not e.ok or not d.ok or msg != 0 or not (d.intr & 0x20)) {
+    puts_(" status:");
+    print_int(e);
+    return -2;
+  }
+  return status;
+}
+
+static void test_esp_dma(int disk) {
+  for(unsigned k = 0; k < sizeof(EXPECT) / sizeof(EXPECT[0]); k++) {
+    const expect_t &x = EXPECT[k];
+    if(x.nblk < 2) {
+      continue;
+    }
+    for(int pre_flush = 0; pre_flush < 2; pre_flush++) {
+      const uint32_t n = 512 * x.nblk;
+      /* dirty the buffer through the cache */
+      for(uint32_t i = 0; i < n; i++) {
+	st8_ram(DMA_BUF + i, 0xa5);
+      }
+      if(pre_flush) {
+	dcbf_range(DMA_BUF, n);
+      }
+      const uint8_t rd[10] = {0x28, 0, static_cast<uint8_t>(x.lba >> 24), static_cast<uint8_t>(x.lba >> 16),
+			      static_cast<uint8_t>(x.lba >> 8), static_cast<uint8_t>(x.lba), 0, 0,
+			      static_cast<uint8_t>(x.nblk), 0};
+      uint16_t xs;
+      const uint32_t t0 = mftb_lo();
+      const int st = esp_cmd_dma(disk, rd, 10, n, &xs);
+      const uint32_t h = fnv1a(reinterpret_cast<const uint8_t *>(DMA_BUF), static_cast<int>(n));
+      const bool ok = st == 0 and h == x.fnv;
+      stamp();
+      puts_("esp dma read lba ");
+      putdec(x.lba);
+      puts_(" x");
+      putdec(x.nblk);
+      puts_(pre_flush ? " (dcbf first)" : " (dirty, snoop)");
+      puts_(": status ");
+      puthex(static_cast<uint32_t>(st & 0xff), 2);
+      puts_(" xfer_status ");
+      puthex(xs, 4);
+      puts_(" fnv=");
+      puthex(h, 8);
+      puts_(ok ? " (expected)" : " expected ");
+      if(not ok) {
+	puthex(x.fnv, 8);
+      }
+      puts_(" tb ");
+      putdec(mftb_lo() - t0);
+      result(ok);
+    }
+  }
+}
+
+/* ---- MESH (internal bus) by polled I/O.  The Apple ROM's F2 trace diverged in this
+ * probe, so each selection is timed. ---- */
+enum {
+  MESH_TCL = 0, MESH_TCH = 1, MESH_FIFO = 2, MESH_CMD = 3, MESH_EXC = 7, MESH_IMASK = 9,
+  MESH_ISTAT = 0xa, MESH_SRC = 0xb, MESH_DST = 0xc, MESH_SYNC = 0xd, MESH_ID = 0xe,
+};
+enum { MC_ARB = 0x01, MC_SELECT = 0x02, MC_BUSFREE = 0x09, MC_RESET = 0x0e };
+enum { MI_DONE = 1, MI_EXC = 2, MI_ERR = 4, MX_SELTO = 1 };
+
+static void mesh_wr(int r, uint8_t v) {
+  st8(MESH_BASE + 0x10u * r, v);
+}
+
+static uint8_t mesh_rd(int r) {
+  return ld8(MESH_BASE + 0x10u * r);
+}
+
+/* the interrupt status once any bit is set, or 0 at the timeout */
+static uint8_t mesh_wait(uint32_t tb_limit) {
+  const uint32_t t0 = mftb_lo();
+  while(mftb_lo() - t0 < tb_limit) {
+    const uint8_t st = mesh_rd(MESH_ISTAT);
+    if(st & 7) {
+      return st;
+    }
+  }
+  return 0;
+}
+
+static void test_mesh() {
+  stamp();
+  puts_("mesh chip id ");
+  puthex(mesh_rd(MESH_ID), 2);
+  puts_("\n");
+  mesh_wr(MESH_IMASK, 0);
+  mesh_wr(MESH_CMD, MC_RESET);
+  uint8_t st = mesh_wait(TB_WAIT);
+  mesh_wr(MESH_ISTAT, 7);
+  stamp();
+  puts_("mesh reset: istat ");
+  puthex(st, 2);
+  result(st & MI_DONE);
+  mesh_wr(MESH_SRC, 7);
+  for(int id = 0; id < 7; id++) {
+    mesh_wr(MESH_DST, static_cast<uint8_t>(id));
+    mesh_wr(MESH_CMD, MC_ARB);
+    const uint8_t a = mesh_wait(TB_WAIT);
+    const uint8_t ax = mesh_rd(MESH_EXC);
+    mesh_wr(MESH_ISTAT, 7);
+    const uint32_t t0 = mftb_lo();
+    mesh_wr(MESH_CMD, MC_SELECT);
+    const uint8_t sl = mesh_wait(TB_WAIT);
+    const uint32_t dt = mftb_lo() - t0;
+    const uint8_t sx = mesh_rd(MESH_EXC);
+    mesh_wr(MESH_ISTAT, 7);
+    const bool absent = (sl & MI_EXC) and (sx & MX_SELTO);
+    stamp();
+    puts_("mesh select id ");
+    putdec(static_cast<uint32_t>(id));
+    puts_(": arb istat ");
+    puthex(a, 2);
+    puts_(" exc ");
+    puthex(ax, 2);
+    puts_(", select istat ");
+    puthex(sl, 2);
+    puts_(" exc ");
+    puthex(sx, 2);
+    puts_(absent ? " (no target)" : (sl & MI_DONE) ? " (target)" : " (?)");
+    puts_(" tb ");
+    putdec(dt);
+    result((a & MI_DONE) and (absent or (sl & MI_DONE)));
+    if(sl & MI_DONE) {
+      /* a target answered: let it go (no command for it here) */
+      mesh_wr(MESH_CMD, MC_BUSFREE);
+      (void)mesh_wait(TB_WAIT);
+      mesh_wr(MESH_ISTAT, 7);
+    }
+  }
+}
+
+/* ---- interrupt routing: a device's line shows as its Grand Central level, the
+ * masked event follows it, and both clear.  Polled: MSR[EE] stays 0. ---- */
+static void irq_report(const char *what, uint32_t bit, bool want) {
+  const uint32_t lv = ld32_le(GC_INT_LEVELS);
+  const uint32_t ev = ld32_le(GC_INT_EVENTS);
+  stamp();
+  puts_("irq ");
+  puts_(what);
+  puts_(": levels ");
+  puthex(lv, 8);
+  puts_(" events ");
+  puthex(ev, 8);
+  result(((lv & bit) != 0) == want and ((ev & bit) != 0) == want);
+}
+
+static void test_irq() {
+  /* MESH: a selection timeout raises its exception interrupt */
+  st32_le(GC_INT_MASK, GC_IRQ_MESH);
+  st32_le(GC_INT_CLEAR, GC_IRQ_MESH);
+  mesh_wr(MESH_ISTAT, 7);
+  mesh_wr(MESH_IMASK, MI_DONE | MI_EXC | MI_ERR);
+  mesh_wr(MESH_DST, 0);
+  mesh_wr(MESH_CMD, MC_ARB);
+  (void)mesh_wait(TB_WAIT);
+  mesh_wr(MESH_ISTAT, 7);
+  st32_le(GC_INT_CLEAR, GC_IRQ_MESH);
+  mesh_wr(MESH_CMD, MC_SELECT);
+  (void)mesh_wait(TB_WAIT);
+  irq_report("mesh raised", GC_IRQ_MESH, true);
+  mesh_wr(MESH_ISTAT, 7);
+  st32_le(GC_INT_CLEAR, GC_IRQ_MESH);
+  irq_report("mesh cleared", GC_IRQ_MESH, false);
+  mesh_wr(MESH_IMASK, 0);
+  /* 53C94: a selection timeout on an absent target, before INTR is read */
+  st32_le(GC_INT_MASK, GC_IRQ_CURIO);
+  esp_wr(ESP_CMD, C_FLUSH);
+  esp_wr(ESP_DEST, 1);
+  const uint8_t tur[6] = {0x00, 0, 0, 0, 0, 0};
+  for(int i = 0; i < 6; i++) {
+    esp_wr(ESP_FIFO, tur[i]);
+  }
+  esp_wr(ESP_CMD, C_SELECT);
+  const uint32_t t0 = mftb_lo();
+  while(not (esp_rd(ESP_STAT) & 0x80) and mftb_lo() - t0 < TB_WAIT) {
+  }
+  irq_report("53c94 raised", GC_IRQ_CURIO, true);
+  (void)esp_rd(ESP_INTR);   /* reading INTR drops the line */
+  st32_le(GC_INT_CLEAR, GC_IRQ_CURIO);
+  irq_report("53c94 cleared", GC_IRQ_CURIO, false);
+  st32_le(GC_INT_MASK, 0);
 }
 
 extern "C" void scsiex_main() {
@@ -418,6 +701,8 @@ extern "C" void scsiex_main() {
   puts_("scsiex: console up\n");
   test_via_rate();
   test_esp();
+  test_mesh();
+  test_irq();
   puts_("SCSIEX DONE pass=");
   putdec(static_cast<uint32_t>(g_pass));
   puts_(" fail=");

@@ -59,12 +59,14 @@ alone.
 Apple code or ROM content.
 
 ## Status (2026-12-24)
-Steps 1 and 2a-c are done: the console, the timebase, the VIA rate, and the 53C94 by polled I/O
-(bus scan, INQUIRY, READ CAPACITY, and 1/2/4/8/16-block reads checked against expect.h, with the
-8-block read repeated 20 times). They pass 24/24 on the ISS, the board and F2. This test found the
-F2 staging-vs-doorbell race (see somerset win_service.h win_flush and formal/f2_doorbell.m).
-Next: 2d (DBDMA), 3 (MESH), 4.
-
-## Open questions
-- Which MESH model the host uses on F2 and the board (and whether its timeouts are wall-clock).
-- Whether ESCC needs any init before polled TX in the model (check mac_escc.cc).
+All the tests are in and pass 46/46 on the ISS and the board:
+- the console, timebase and VIA rate;
+- the 53C94 by polled I/O (bus scan, INQUIRY, READ CAPACITY, 1/2/4/8/16-block reads checked against expect.h,
+  with the 8-block read repeated 20 times);
+- the 53C94 by DMA through Curio's DBDMA channel, into a buffer the CPU first dirtied through its cache, with and
+  without a dcbf. On the board the inbound DMA snoop makes the sectors visible either way;
+- MESH (reset, then arbitrate and select for each target; the internal bus is empty and each selection timeout is
+  ~3.1M TB ticks);
+- interrupt routing: the MESH and 53C94 lines raise and clear their Grand Central level and event.
+The polled-I/O part found the F2 staging-vs-doorbell race (somerset win_service.h win_flush,
+formal/f2_doorbell.m).
