@@ -124,6 +124,20 @@ static mac_board_t *g_mac = nullptr;
 static uint32_t g_snoop_seq = 0;
 static uint64_t g_snoops = 0, g_out_snoops = 0;
 static bool g_steer = false;   /* --display or --input: the mouse is steered */
+/* --display: RawMouse is snooped every --mouse-snoop-ms only while a move from
+ * the display is being followed, and every MOUSE_IDLE_NS otherwise.  Each snoop
+ * holds up the core (a held load is NACKed), and on F2 its handshake is PCIe
+ * round trips: snooping every 5 ms throughout stalled the Mac's boot.  A move is
+ * followed until the cursor has sat on the target for MOUSE_SETTLE snoops in a
+ * row: ADB moves already sent can land after one on-target snoop, and stopping
+ * there left the cursor overshot, with clicks landing off the pointer.  The idle
+ * snoop catches what is left.  --input scripts snoop always. */
+static const uint64_t MOUSE_IDLE_NS = 500000000ull;
+static const int MOUSE_SETTLE = 6;
+static bool g_display = false, g_mouse_follow = false, g_mouse_seen = false;   /* seen: a move has come */
+static int g_mouse_settled = 0;
+static uint64_t g_mouse_follow_end = 0;   /* follow fast at most MOUSE_FOLLOW_NS after a move */
+static const uint64_t MOUSE_FOLLOW_NS = 2000000000ull;
 
 static uint64_t mono_ns() {
   struct timespec ts;
@@ -422,6 +436,34 @@ static bool map_guest(sparse_mem *sm, int fd, uint64_t phys_addr) {
 static const uint32_t SND_CAP_DDR = 0x1d000000u, SND_CAP_SIZE = 16u << 20;
 static uint8_t *g_snd_cap = nullptr;
 static uint32_t g_snd_rd = 0;
+/* --snd-pipe: the same sound to a named pipe as f2-console records (its
+ * box/audio_relay.py): "F2AU", u32 rate, u32 n, n bytes of s16le stereo, all
+ * little-endian.  Each record fits PIPE_BUF, so a non-blocking write is all or
+ * nothing; a full pipe (no listener keeping up) drops the record instead of
+ * stalling the emulation. */
+static int g_snd_pipe = -1;
+static uint64_t g_snd_pipe_drops = 0;
+static void snd_pipe_put(const uint8_t *be, uint32_t n, uint32_t rate) {
+  static const uint32_t MAX_PCM = (4096 - 12) & ~3u;
+  uint8_t rec[4096];
+  for(uint32_t o = 0; o + 4 <= n; ) {
+    const uint32_t k = std::min((n - o) & ~3u, MAX_PCM);
+    memcpy(rec, "F2AU", 4);
+    for(int i = 0; i < 4; i++) {
+      rec[4 + i] = static_cast<uint8_t>(rate >> (8 * i));
+      rec[8 + i] = static_cast<uint8_t>(k >> (8 * i));
+    }
+    for(uint32_t i = 0; i < k; i += 2) {
+      rec[12 + i] = be[o + i + 1];
+      rec[12 + i + 1] = be[o + i];
+    }
+    if(write(g_snd_pipe, rec, 12 + k) != static_cast<ssize_t>(12 + k)) {
+      g_snd_pipe_drops++;
+    }
+    o += k;
+  }
+}
+
 static void snd_drain() {
   if(g_snd_cap == nullptr) {
     return;
@@ -442,6 +484,9 @@ static void snd_drain() {
     uint32_t n = std::min(wr - g_snd_rd, static_cast<uint32_t>(sizeof(buf)));
     n = std::min(n, SND_CAP_SIZE - off);
     memcpy(buf, g_snd_cap + off, n);
+    if(g_snd_pipe >= 0) {
+      snd_pipe_put(buf, n, mac_board_t::snd_rate((st >> 1) & 7));
+    }
     g_mac->snd_wav_put(buf, n, mac_board_t::snd_rate((st >> 1) & 7));
     g_snd_rd += n;
   }
@@ -464,14 +509,28 @@ static void mac_tick(uint64_t t0) {
     }
     else if(e.kind == x_input_t::MOVE) {
       g_mac->host_mouse(e.x, e.y);
+      g_mouse_follow = true;
+      g_mouse_seen = true;
+      g_mouse_settled = 0;
+      g_mouse_follow_end = g_s->icnt + (MOUSE_FOLLOW_NS >> 4);
     }
     else {
       g_mac->host_button(e.down);
     }
   }
-  if(g_steer and (g_s->icnt >= next_mouse)) {
+  if(g_steer and (g_s->icnt >= next_mouse) and (g_mouse_seen or not g_display)) {
     snoop_line(RAW_MOUSE_LINE);
-    next_mouse = g_s->icnt + (g_mouse_snoop_ns >> 4);
+    if(g_display) {
+      if(not g_mac->host_mouse_at_target()) {
+	g_mouse_follow = true;
+	g_mouse_settled = 0;
+      }
+      else if(g_mouse_follow and (++g_mouse_settled >= MOUSE_SETTLE)) {
+	g_mouse_follow = false;
+      }
+    }
+    const bool fast = (g_mouse_follow and (g_s->icnt < g_mouse_follow_end)) or not g_display;
+    next_mouse = g_s->icnt + ((fast ? g_mouse_snoop_ns : MOUSE_IDLE_NS) >> 4);
   }
   dma_rtl_drain();
   dma_drain();
@@ -532,7 +591,7 @@ static void dump_rtrace() {
 }
 
 int main(int argc, char *argv[]) {
-  std::string kernel, mac_rom, cdr, hd, nvram, input, fbdump, display, bp_fault, dumpram, snd_wav;
+  std::string kernel, mac_rom, cdr, hd, nvram, input, fbdump, display, bp_fault, dumpram, snd_wav, snd_pipe;
   bool snd_model = false;
   uint32_t mouse_snoop_ms = MOUSE_SNOOP_NS / 1000000;
   bool mouse_rel = false, dma_model = false, gc_model = false, scsi_model = false;
@@ -557,6 +616,7 @@ int main(int argc, char *argv[]) {
       ("scsi-model", po::bool_switch(&scsi_model), "--mac: Curio's 53C94 is the board model's (mac_scsi.cc), not the PL's; implied by --dma-model and --gc-model")
       ("snd-model", po::bool_switch(&snd_model), "--mac: sound out (AWACS, channel 8) is the board model's, not the PL's (gc_sound.sv); implied by --scsi-model")
       ("snd-wav", po::value<std::string>(&snd_wav), "--mac: write the sound output as a .wav (the PL's capture ring, or the model's)")
+      ("snd-pipe", po::value<std::string>(&snd_pipe), "--mac: also stream the PL's sound capture to this named pipe as f2-console audio records (dropped when the pipe is full)")
       ("gc-model", po::bool_switch(&gc_model), "--mac: Grand Central's interrupt controller is the board model's, not the PL's")
       ("bp-fault", po::value<std::string>(&bp_fault), "freeze on a fault at this pc (hex) and dump the retire ring at exit (trace bits only)")
       ("control", po::value<uint64_t>(&control), "physical address of the S00_AXI registers")
@@ -576,12 +636,8 @@ int main(int argc, char *argv[]) {
 
 #ifdef KANSAS_F2
   /* AWS F2 (f2_pci.hh): the registers are the OCL BAR, the DRAM the card DDR
-   * behind PCIS from offset 0; no X display (x_display maps VRAM through /dev/mem) */
+   * behind PCIS from offset 0; --display reads the VRAM through that BAR too */
   (void)control;
-  if(not display.empty()) {
-    fprintf(stderr, "kansas_arm: --display is not supported on F2\n");
-    return 1;
-  }
   uint64_t phys_addr = 0;
   const std::string bdf = f2_find_bdf();
   if(bdf.empty()) {
@@ -673,13 +729,19 @@ int main(int argc, char *argv[]) {
     }
     g_mac->use_vram(dram + VRAM_DDR);
     g_steer = (not display.empty() or not input.empty()) and not mouse_rel;
+    g_display = not display.empty();
     g_mac->host_mouse_rel(mouse_rel);
     /* wall-clock time: a timer callback re-arms from its own due time */
     g_mac->sched_from_due = true;
     g_mouse_snoop_ns = static_cast<uint64_t>(mouse_snoop_ms) * 1000000;
     g_mac->dma_wr_hook = dma_wr;
     g_mac->dma_rd_ready_hook = dma_rd_ready;
-    if(not display.empty() and not x_display_start(display, g_mac, phys_addr + VRAM_DDR)) {
+#ifdef KANSAS_F2
+    const uint8_t *vram_bar = dram + VRAM_DDR;
+#else
+    const uint8_t *vram_bar = nullptr;
+#endif
+    if(not display.empty() and not x_display_start(display, g_mac, phys_addr + VRAM_DDR, vram_bar)) {
       return 1;
     }
     printf("kansas_arm: DRAM at 0x%llx, the Mac ROM %s\n", static_cast<unsigned long long>(phys_addr),
@@ -808,7 +870,14 @@ int main(int argc, char *argv[]) {
     hw.out = dram + WIN_STG_PA + DMA_STG_OUT;
     hw.snd = not snd_model;
     g_mac->curio_scsi_rtl(hw);
-    if(g_mac->snd_rtl and not snd_wav.empty()) {
+    if(g_mac->snd_rtl and not snd_pipe.empty()) {
+      g_snd_pipe = open(snd_pipe.c_str(), O_WRONLY | O_NONBLOCK);
+      if(g_snd_pipe < 0) {
+	perror("kansas_arm: --snd-pipe (needs a reader, e.g. f2-console's audio_relay.py)");
+	return 1;
+      }
+    }
+    if(g_mac->snd_rtl and (not snd_wav.empty() or g_snd_pipe >= 0)) {
       g_snd_cap = dram + SND_CAP_DDR;
       g_snd_rd = g_d->read32(REG_SND_STAT) & ~0xfu;
     }
@@ -904,6 +973,10 @@ int main(int argc, char *argv[]) {
 	 static_cast<unsigned long long>(win.cons), static_cast<unsigned long long>(win.stores),
 	 static_cast<unsigned long long>(win.reads), static_cast<unsigned long long>(win.bad_records),
 	 static_cast<unsigned long long>(win.nacks));
+  if(g_snd_pipe >= 0) {
+    printf("kansas_arm: --snd-pipe: %llu audio records dropped (pipe full)\n",
+	   static_cast<unsigned long long>(g_snd_pipe_drops));
+  }
   if(g_mac) {
     if(g_mac->curio_scsi) {
       const scsi_rtl_t *c = g_mac->curio_scsi;

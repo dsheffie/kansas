@@ -31,6 +31,9 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#ifdef __x86_64__
+#include <immintrin.h>
+#endif
 #include "mac_board.hh"
 #include "x_display.hh"
 
@@ -55,6 +58,23 @@ static void cache_inval(const uint8_t *p, uint32_t n) {
   (void)n;
 #endif
 }
+
+/* F2: the VRAM through the card's write-combining BAR.  A plain load there is
+ * an uncached PCIe read; MOVNTDQA reads a whole 64 B line into a streaming
+ * buffer, so the four 16 B loads of a line cost one round trip. */
+#ifdef __x86_64__
+__attribute__((target("sse4.1")))
+static void bar_copy(uint8_t *dst, const uint8_t *src, uint32_t n) {
+  for(uint32_t i = 0; i < n; i += 16) {
+    const __m128i v = _mm_stream_load_si128(reinterpret_cast<__m128i *>(const_cast<uint8_t *>(src + i)));
+    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i), v);
+  }
+}
+#else
+static void bar_copy(uint8_t *dst, const uint8_t *src, uint32_t n) {
+  memcpy(dst, src, n);
+}
+#endif
 
 static void push_input(const x_input_t &e) {
   std::lock_guard<std::mutex> lk(g_lock);
@@ -154,8 +174,12 @@ static void x_resize(x_win_t *x, std::vector<uint32_t> *cur, uint32_t w, uint32_
 			w, h, 32, w * 4);
 }
 
-static void x_main(x_win_t x, const mac_board_t *mac, const uint8_t *vram) {
+static void x_main(x_win_t x, const mac_board_t *mac, const uint8_t *vram, const uint8_t *bar) {
   std::vector<uint32_t> cur(MAX_W * MAX_H), prev(MAX_W * MAX_H, 0);
+  std::vector<uint8_t> shadow(bar ? VRAM_SIZE : 0);
+  if(bar) {
+    vram = shadow.data();
+  }
   bool full = true;
   struct timespec next;
   clock_gettime(CLOCK_MONOTONIC, &next);
@@ -202,9 +226,14 @@ static void x_main(x_win_t x, const mac_board_t *mac, const uint8_t *vram) {
 	x_resize(&x, &cur, w, h);
 	full = true;
       }
-      cache_inval(vram, VRAM_SIZE);
+      if(bar) {
+	bar_copy(shadow.data(), bar, VRAM_SIZE);
+      }
+      else {
+	cache_inval(vram, VRAM_SIZE);
+      }
       for(uint32_t y = 0; y < h; y++) {
-	mac->fb_row(static_cast<int>(y), &cur[y * w], vram);
+	mac->fb_row(static_cast<int>(y), &cur[y * w], vram, true);
       }
       uint32_t y0 = 0, y1 = h - 1;
       if(not full) {
@@ -236,15 +265,19 @@ static void x_main(x_win_t x, const mac_board_t *mac, const uint8_t *vram) {
   XCloseDisplay(x.dpy);
 }
 
-bool x_display_start(const std::string &disp, const mac_board_t *mac, uint64_t vram_pa) {
-  const int fd = open("/dev/mem", O_RDONLY);   /* not O_SYNC: cacheable */
-  void *v = (fd < 0) ? MAP_FAILED : mmap(nullptr, VRAM_SIZE, PROT_READ, MAP_SHARED, fd, vram_pa);
-  if(fd >= 0) {
-    close(fd);
-  }
-  if(v == MAP_FAILED) {
-    perror("kansas_arm: --display: mapping the VRAM");
-    return false;
+bool x_display_start(const std::string &disp, const mac_board_t *mac, uint64_t vram_pa,
+		     const uint8_t *vram_bar) {
+  void *v = nullptr;
+  if(vram_bar == nullptr) {
+    const int fd = open("/dev/mem", O_RDONLY);   /* not O_SYNC: cacheable */
+    v = (fd < 0) ? MAP_FAILED : mmap(nullptr, VRAM_SIZE, PROT_READ, MAP_SHARED, fd, vram_pa);
+    if(fd >= 0) {
+      close(fd);
+    }
+    if(v == MAP_FAILED) {
+      perror("kansas_arm: --display: mapping the VRAM");
+      return false;
+    }
   }
   x_win_t x;
   x.dpy = XOpenDisplay(disp.c_str());
@@ -266,7 +299,7 @@ bool x_display_start(const std::string &disp, const mac_board_t *mac, uint64_t v
   XMapWindow(x.dpy, x.win);
   x.gc = DefaultGC(x.dpy, scr);
   g_stop = false;
-  g_thr = std::thread(x_main, x, mac, static_cast<const uint8_t *>(v));
+  g_thr = std::thread(x_main, x, mac, static_cast<const uint8_t *>(v), vram_bar);
   fprintf(stderr, "kansas_arm: screen on X display %s\n", disp.c_str());
   return true;
 }

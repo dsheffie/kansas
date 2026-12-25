@@ -21,9 +21,13 @@ struct x_input_t {
 
 /* vram_pa: Control's VRAM in the FPGA's DRAM (kansas_soc VRAM_DDR; the core's
  * stores go there, never to the model), 4 MB, read through a cacheable
- * mapping of its own.  false: the display or the VRAM cannot be opened, or the
+ * mapping of its own.  vram_bar (F2): the VRAM already mapped through the
+ * card's PCIe BAR instead; each frame copies it to a local buffer first (one
+ * 64 B streaming read per line, not a PCIe round trip per pixel byte), and
+ * vram_pa is unused.  false: the display or the VRAM cannot be opened, or the
  * display is not 24-bit RGB888. */
-bool x_display_start(const std::string &disp, const mac_board_t *mac, uint64_t vram_pa);
+bool x_display_start(const std::string &disp, const mac_board_t *mac, uint64_t vram_pa,
+		     const uint8_t *vram_bar);
 void x_display_stop();
 /* append the input events since the last call */
 void x_display_input(std::deque<x_input_t> *out);
