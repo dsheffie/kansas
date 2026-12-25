@@ -1,0 +1,5 @@
+*.o
+scsiex.elf
+scsiex.bin
+scsiex.rom
+expect.h

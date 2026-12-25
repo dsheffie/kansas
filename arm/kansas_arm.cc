@@ -710,6 +710,7 @@ int main(int argc, char *argv[]) {
   dev.read = win_read;
   dev.write = win_write;
   win_init(&win, dram + WIN_STG_PA, doorbell, nullptr, dev);
+  win_marker_init(dram + WIN_STG_PA);   /* win_flush(): before staging doorbells */
 
   /* reset the PL (core, window), then resume at the reset vector */
   g_d->write32(REG_BASE, static_cast<uint32_t>(phys_addr));

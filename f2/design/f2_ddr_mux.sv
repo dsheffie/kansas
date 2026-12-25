@@ -6,7 +6,14 @@
  * Grants alternate when both masters want the same channel.  Reads and writes
  * are independent; henry keeps its own same-line write ordering (f2_lane), and
  * the host and henry coordinate through the staging-ring protocol, so the mux
- * needs no address ordering of its own. */
+ * needs no address ordering of its own.
+ *
+ * INVARIANT the host's staging protocol relies on (somerset win_service.h
+ * win_flush, checked in formal/f2_doorbell.m): ONE write at a time, taken in
+ * arrival order per master, and the next AW only after the previous B.  The
+ * host's marker write therefore reaches DDR after every staging write before it.
+ * Do not pipeline the write channel (several writes in flight, or an early B)
+ * without revisiting that protocol. */
 module f2_ddr_mux
   (input  logic          clk,
    input  logic          reset,
