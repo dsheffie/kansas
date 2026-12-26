@@ -46,7 +46,7 @@ done
 cp "$F2"/constraints/cl_timing_user.xdc "$CL/build/constraints/cl_timing_user.xdc"
 
 # KANSAS_CLK_MHZ=<MHz> (default 100): the MMCM clock (cl_kansas.sv) and every
-# clock-derived constant in the SoC (somerset machine.vh TB_DIV, ncr53c94.sv,
+# clock-derived constant in the SoC (rtl/soc.vh TB_DIV, ncr53c94.sv,
 # gc_sound.sv) from one number.  The 12.5 MHz timebase needs a multiple of 12.5 MHz,
 # and the MMCM's 1 GHz VCO divide moves in 1/8 steps.
 : "${KANSAS_CLK_MHZ:=100}"
@@ -62,7 +62,8 @@ for d in $SV2V_DEFINES; do
   DEFS="$DEFS -D$d"
 done
 OUT="$CL/design/mipscore.v"
-sv2v -I"$SOM" -DFPGA -DKANSAS_SOC $DEFS "$SOM"/*.sv "$ROOT"/rtl/*.sv > "$OUT"
+# rtl/soc.vh first: it sets the core knobs the board decides (gen_kansas_fpga.sh)
+sv2v -I"$SOM" -I"$ROOT/rtl" -DFPGA -DKANSAS_SOC $DEFS "$ROOT"/rtl/soc.vh "$SOM"/*.sv "$ROOT"/rtl/*.sv > "$OUT"
 [ -s "$OUT" ] || { echo "setup_cl: sv2v produced no mipscore.v" >&2; exit 1; }
 if grep -q 'import "DPI-C"' "$OUT"; then
   echo "setup_cl: a DPI import reached the netlist" >&2

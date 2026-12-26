@@ -16,7 +16,7 @@
 // Values are as the window carries them: the CPU's big-endian word with its
 // bytes swapped (bswap32 of what the ISS's awacs_st gets / awacs_ld returns).
 // -----------------------------------------------------------------------------
-`include "machine.vh"
+`include "soc.vh"
 module gc_sound #(parameter logic [31:0] ROM_DDR = 32'h10000000,
 		  parameter logic [31:0] CAP_PA  = 32'h1d000000,
 		  parameter int          CAP_LG  = 24,

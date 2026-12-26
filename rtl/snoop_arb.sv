@@ -1,4 +1,4 @@
-`include "machine.vh"
+`include "soc.vh"
 // -----------------------------------------------------------------------------
 // snoop_arb.sv -- two requesters on the L2's one snoop port: the ARM's
 // doorbell (arm_snoop.sv) and the DBDMA engine's dma_snoop_shim.  A grant

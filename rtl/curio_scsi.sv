@@ -6,7 +6,7 @@
 // Sound out (gc_sound.sv) shares the register path and the memory port; it is
 // the RTL's only with hw (snd_hw, the SoC's decode and the ARM's ops).
 // -----------------------------------------------------------------------------
-`include "machine.vh"
+`include "soc.vh"
 module curio_scsi #(parameter logic [31:0] ROM_DDR = 32'h10000000,
 		    parameter int SEL_DIV = 1)
   (input  logic                 clk,

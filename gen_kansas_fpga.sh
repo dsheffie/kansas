@@ -30,7 +30,9 @@ DEFS=""
 for d in $SV2V_DEFINES; do
   DEFS="$DEFS -D$d"
 done
-sv2v -I"$SOM" -DFPGA -DKANSAS_SOC $DEFS $CORE "$ROOT"/rtl/*.sv > "$OUT"
+# rtl/soc.vh first: it sets the core knobs the board decides before machine.vh
+# fills in defaults (the core files are listed ahead of the SoC's)
+sv2v -I"$SOM" -I"$ROOT/rtl" -DFPGA -DKANSAS_SOC $DEFS "$ROOT"/rtl/soc.vh $CORE "$ROOT"/rtl/*.sv > "$OUT"
 [ -s "$OUT" ] || { echo "[gen_kansas_fpga] ERROR: empty sv2v output" >&2; exit 1; }
 if grep -q 'import "DPI-C"' "$OUT"; then
   echo "[gen_kansas_fpga] ERROR: a DPI import reached the FPGA netlist" >&2

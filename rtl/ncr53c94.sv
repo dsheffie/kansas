@@ -26,7 +26,7 @@
 // Not modeled: parity errors (the bytes come from memory), target mode,
 // reselection, synchronous transfer.
 // -----------------------------------------------------------------------------
-`include "machine.vh"
+`include "soc.vh"
 module ncr53c94 #(parameter logic [31:0] IN_PA  = 32'h1e800000,
 		  parameter logic [31:0] OUT_PA = 32'h1ec00000,
 		  parameter int CLK_MHZ = `KANSAS_CLK_MHZ,

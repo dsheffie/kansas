@@ -1,5 +1,5 @@
 // copied unchanged from kodiak rtl/arm_snoop.sv (6e090fe, same author)
-`include "machine.vh"
+`include "soc.vh"
 // -----------------------------------------------------------------------------
 // arm_snoop.sv -- a coherent read for software on the ARM: before the ARM reads
 // a line of guest RAM directly from DRAM (an IOMMU page-table entry, for the

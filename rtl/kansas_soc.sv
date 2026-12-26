@@ -39,7 +39,7 @@
 // board, or kansas_arm --gc-model).  Everything else is core_l1d_l1i's, under the
 // same names, so a testbench drives the SoC as it drove the bare core.
 // -----------------------------------------------------------------------------
-`include "machine.vh"
+`include "soc.vh"
 
 module kansas_soc #(parameter logic [31:0] ROM_DDR = 32'h10000000,     /* the 4MB ROM image */
 		 parameter logic [31:0] VRAM_DDR = 32'h18000000)    /* Control's 4MB VRAM */

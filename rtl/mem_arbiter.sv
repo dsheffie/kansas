@@ -1,6 +1,6 @@
 // copied from henry rtl/mem_arbiter.sv (cf40d2e + 804d070 REG_OUT, same author), plus the lint waiver
 /* verilator lint_off WIDTH */
-`include "machine.vh"
+`include "soc.vh"
 // -----------------------------------------------------------------------------
 // mem_arbiter.sv -- parameterized weighted round-robin DRAM arbiter.
 //

@@ -1,4 +1,4 @@
-`include "machine.vh"
+`include "soc.vh"
 // -----------------------------------------------------------------------------
 // dbdma_engine.sv -- one Grand Central DBDMA channel (Curio's, channel 0): the
 // channel registers, the descriptor walk and the data mover.  The semantics are

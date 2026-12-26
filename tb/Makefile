@@ -92,14 +92,14 @@ $(RTL)/kansas_soc.sv : $(SOM)/core_l1d_l1i.sv $(RTL)/kansas_soc.tmpl $(RTL)/gen_
 	python3 $(RTL)/gen_kansas_soc.py $(SOM)/core_l1d_l1i.sv $(RTL)/kansas_soc.tmpl > $@
 
 obj_kansas/Vcore_l1d_l1i__ALL.a : $(SV_SRC) ../sv2v_defines
-	$(VERILATOR) -cc $(RTL)/kansas_soc.sv -y $(RTL) -y $(SOM) +incdir+$(SOM) --top-module kansas_soc --prefix Vcore_l1d_l1i --Mdir obj_kansas +define+KANSAS_SOC +define+PIPETRACE +define+ENABLE_TLB_MIRROR $(VFLAGS_EXTRA)
+	$(VERILATOR) -cc $(RTL)/kansas_soc.sv -y $(RTL) -y $(SOM) +incdir+$(RTL) +incdir+$(SOM) --top-module kansas_soc --prefix Vcore_l1d_l1i --Mdir obj_kansas +define+KANSAS_SOC +define+PIPETRACE +define+ENABLE_TLB_MIRROR $(VFLAGS_EXTRA)
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_kansas -f Vcore_l1d_l1i.mk
 
 # dbdma_tb: dbdma_engine.sv against the reference engine, mac_dbdma.cc (random)
 TB_OBJ = interpret.o mac_board.o mac_cuda.o mac_dbdma.o mac_scsi.o mac_53c94.o mac_control.o mac_swim3.o mac_mace.o mac_escc.o fp_iss.o disassemble.o loadelf.o helper.o sparse_mem.o verilated.o
 
-obj_dbdma/Vdbdma_engine__ALL.a : $(RTL)/dbdma_engine.sv $(SOM)/machine.vh
-	$(VERILATOR) -cc $< +incdir+$(SOM) --top-module dbdma_engine --Mdir obj_dbdma
+obj_dbdma/Vdbdma_engine__ALL.a : $(RTL)/dbdma_engine.sv $(RTL)/soc.vh $(SOM)/machine.vh
+	$(VERILATOR) -cc $< +incdir+$(RTL) +incdir+$(SOM) --top-module dbdma_engine --Mdir obj_dbdma
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_dbdma -f Vdbdma_engine.mk
 
 dbdma_tb : dbdma_tb.cc $(SOM)/dbdma_rtl.hh $(TB_OBJ) obj_dbdma/Vdbdma_engine__ALL.a $(SF_LIB)
@@ -115,8 +115,8 @@ gc_tb : gc_tb.cc $(SOM)/gc_rtl.hh $(TB_OBJ) obj_gc/Vgc_intc__ALL.a $(SF_LIB)
 
 # scsi_tb: the RTL 53C94 and its DMA channel (curio_scsi.sv) against the board
 # model's, mac_53c94.cc on mac_dbdma.cc (random).  Select timeouts are 1/256
-obj_scsi/Vcurio_scsi__ALL.a : $(RTL)/curio_scsi.sv $(RTL)/curio_regs.sv $(RTL)/ncr53c94.sv $(RTL)/dbdma_engine.sv $(RTL)/gc_sound.sv $(SOM)/machine.vh
-	$(VERILATOR) -cc $< -y $(RTL) +incdir+$(SOM) -GSEL_DIV=256 --public-flat-rw --top-module curio_scsi --Mdir obj_scsi
+obj_scsi/Vcurio_scsi__ALL.a : $(RTL)/curio_scsi.sv $(RTL)/curio_regs.sv $(RTL)/ncr53c94.sv $(RTL)/dbdma_engine.sv $(RTL)/gc_sound.sv $(RTL)/soc.vh $(SOM)/machine.vh
+	$(VERILATOR) -cc $< -y $(RTL) +incdir+$(RTL) +incdir+$(SOM) -GSEL_DIV=256 --public-flat-rw --top-module curio_scsi --Mdir obj_scsi
 	$(MAKE) OPT_FAST="-O3 -flto" -C obj_scsi -f Vcurio_scsi.mk
 
 scsi_tb : scsi_tb.cc $(SOM)/scsi_rtl.hh $(TB_OBJ) obj_scsi/Vcurio_scsi__ALL.a $(SF_LIB)

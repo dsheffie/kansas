@@ -1,5 +1,5 @@
 // from henry rtl/dma_snoop_shim.sv (cf40d2e, same author), plus win_valid / win_addr
-`include "machine.vh"
+`include "soc.vh"
 // -----------------------------------------------------------------------------
 // dma_snoop_shim.sv -- make one DMA master coherent with the inclusive L2.
 //
