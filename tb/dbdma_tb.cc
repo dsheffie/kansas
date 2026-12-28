@@ -156,7 +156,7 @@ int main(int argc, char *argv[]) {
     }
     for(state_t *s : {s0, s1}) {
       s->icnt += 2;
-      s->mac = nullptr;
+      s->board = nullptr;
     }
     b0->after_insn(true, false);
     b1->after_insn(true, false);

@@ -6,3 +6,7 @@
 	path = ultra96v2_driver
 	url = git@github.com:dsheffie/naive-driver-for-rv64-on-ultra96v2.git
 	branch = main
+[submodule "powermac-sim"]
+	path = powermac-sim
+	url = git@github.com:dsheffie/powermac-sim.git
+	branch = main

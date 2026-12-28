@@ -6,11 +6,11 @@
 #   ./run.sh                     SEEDS="1 .. 12", each under the four options below
 #   ./run.sh SEED [options]      one run (--win-lat N, --nack-every N, ...)
 #
-# CORE (../kansas_core) and ISS (../../somerset/ppc_iss) name other binaries;
+# CORE (../kansas_core) and ISS (../../powermac-sim/ppc_iss, the --mac one) name other binaries;
 # NOPS is the number of random operations.  Everything goes to build/.
 cd "$(dirname "$0")" || exit 1
 CORE=$(readlink -f "${CORE:-../kansas_core}")
-ISS=$(readlink -f "${ISS:-../../somerset/ppc_iss}")
+ISS=$(readlink -f "${ISS:-../../powermac-sim/ppc_iss}")
 NOPS=${NOPS:-2000}
 CLANG=${CLANG:-clang}
 LLD=${LLD:-ld.lld}
