@@ -320,13 +320,13 @@ static void dump() {
 	 CHIP(r_state), CHIP(r_init), CHIP(r_ncmd), CHIP(r_cmd0), CHIP(r_nfifo), CHIP(r_tcounter) & 0xffffff, CHIP(r_tc0),
 	 CHIP(r_istatus), CHIP(r_seqst), CHIP(r_seqh), CHIP(r_dir), CHIP(r_ph), CHIP(r_atn), CHIP(r_bsy), CHIP(r_ask), CHIP(r_op),
 	 CHIP(r_avail), CHIP(r_pos), CHIP(r_tmr), ENG(r_state));
-  printf("  channel: ref stat %04x ptr %08x len %x res %x; rtl stat %04x ptr %08x len %x res %x\n", ch->ch_stat, ch->cmd_ptr,
-	 ch->queue_len, ch->res_count, ENG(r_stat), ENG(r_ptr), ENG(r_len), ENG(r_res));
+  printf("  channel: ref stat %04x ptr %08x len %x moved %x; rtl stat %04x ptr %08x len %x res %x\n", ch->regs().stat,
+	 ch->regs().cmd_ptr, ch->len, ch->done, ENG(r_stat), ENG(r_ptr), ENG(r_len), ENG(r_res));
 }
 static void fail(const char *why) {
   printf("FAIL: %s (seed %u, step %llu)\n", why, g_seed, static_cast<unsigned long long>(g_step));
   dump();
-  for(uint32_t d = ch->cmd_ptr - 96; d < ch->cmd_ptr + 32 and d >= DESC; d += 16) {
+  for(uint32_t d = ch->regs().cmd_ptr - 96; d < ch->regs().cmd_ptr + 32 and d >= DESC; d += 16) {
     uint32_t w[4];
     memcpy(w, m_ref->mem + d, 16);
     printf("  descriptor %05x: %08x %08x %08x %08x\n", d, w[0], w[1], w[2], w[3]);
@@ -436,7 +436,7 @@ static void compare() {
   if(ref->drq != (CHIP(drq) != 0)) {
     fail("DREQ");
   }
-  if(ch->ch_stat != ENG(r_stat) or ch->cmd_ptr != ENG(r_ptr) or (ch->is_active() and ch->queue_len != ENG(r_len))) {
+  if(ch->regs().stat != ENG(r_stat) or ch->regs().cmd_ptr != ENG(r_ptr) or (ch->is_active() and ch->len != ENG(r_len))) {
     fail("DMA channel");
   }
   /* DREQ (bit 5) in a written xferStatus: the model sets it on an edge only, and
@@ -461,7 +461,7 @@ static void compare() {
     }
     fail("memory");
   }
-  if(b0->snd_out_dma->branch_select != b1->snd_out_dma->branch_select) {
+  if(b0->snd_out_dma->regs().branch_select != b1->snd_out_dma->regs().branch_select) {
     fail("a register quad");
   }
   const bool irq0 = (b0->gc_int_events & 1) != 0;
