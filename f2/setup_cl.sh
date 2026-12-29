@@ -3,7 +3,9 @@
 #
 # (Re)creates hdk/cl/examples/cl_kansas in an aws-fpga checkout: AWS's own
 # CL_TEMPLATE (build scripts, constraints, testbench hooks -- Amazon Software
-# License, so they stay in the aws-fpga tree and are not copied into kansas)
+# License, so they stay in the aws-fpga tree and are not copied into kansas;
+# the one exception is the sh_ddr instance in f2/design/cl_kansas.sv, whose
+# port hookup follows the template's)
 # plus kansas's sources:
 #   f2/design/*        the F2 top level and clock-crossing logic (henry's f2/design)
 #   ip_hdl/*.v         the Ultra96 AXI wrapper (built with KANSAS_F2 defined)

@@ -1,5 +1,13 @@
 # Grand Central DBDMA (then the 53C94) in RTL -- plan
 
+> **Note (2026-12-28):** this is the design history of the first DMA, interrupt
+> and sound RTL. The first versions of `dbdma_engine.sv`, `gc_intc.sv` and
+> `gc_sound.sv` were written from the DingusPPC-derived C++ models this plan
+> describes; they have been replaced by a clean-room rewrite; see `PROVENANCE.md`. The contracts,
+> phases and test results below still describe the interfaces and the
+> 53C94 work, but where this document describes the old engine's internals,
+> the current RTL may differ.
+
 dsheffie 2026-12-18: "yes write the plan".  Status
 (2026-12-19): phases 0 and 1 done, Curio's DMA engine runs on the FPGA.  Next is
 phase 2, the 53C94: dsheffie chose to finish SCSI (depth first) before the other

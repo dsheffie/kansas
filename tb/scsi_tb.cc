@@ -1,5 +1,5 @@
 /* scsi_tb.cc: curio_scsi.sv (the 53C94, its DBDMA channel and their registers)
- * under somerset's scsi_rtl.hh against the C++ model, mac_53c94.cc on
+ * under powermac-sim's scsi_rtl.hh against the C++ model, mac_53c94.cc on
  * mac_dbdma.cc.  Random driver traffic goes to both, against two copies of
  * targets that behave at random but alike (chunked data either way, short
  * transfers, long messages, late phases, leaving the bus early).  After each

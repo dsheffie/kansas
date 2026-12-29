@@ -1,4 +1,4 @@
-/* gc_tb.cc: gc_intc.sv under somerset's gc_rtl.hh against the reference, the
+/* gc_tb.cc: gc_intc.sv under powermac-sim's gc_rtl.hh against the reference, the
  * board model's interrupt controller (mac_board.cc): random levels from the
  * ARM and from the RTL devices, register accesses of every size through the
  * board (the window's way) and 4-byte ones at the SoC's port, also in the same

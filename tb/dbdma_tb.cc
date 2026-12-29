@@ -1,4 +1,4 @@
-/* dbdma_tb.cc: dbdma_engine.sv under somerset's dbdma_rtl.hh against the
+/* dbdma_tb.cc: dbdma_engine.sv under powermac-sim's dbdma_rtl.hh against the
  * reference engine (mac_dbdma.cc): random descriptor programs, device progress
  * and register writes go to both; after each, the guest's memory, the channel
  * registers, the interrupt events and the device's byte stream must match.

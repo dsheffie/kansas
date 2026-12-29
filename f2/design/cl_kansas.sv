@@ -3,6 +3,8 @@
  * henry-ip28 ip28-config 1e8019e plus its working-tree fixes, 2026-12-22): the
  * same clocking, crossings, DDR mux and shell tie-offs, with kansas_soc's
  * Ultra96 wrapper (ip_hdl, built with KANSAS_F2) in henry's place.
+ * The sh_ddr instance's port hookup follows AWS's CL_TEMPLATE.sv (aws-fpga
+ * HDK, Amazon Software License), as the shell's DDR interface requires.
  *
  * Two clock domains:
  *   clk_main_a0 (250 MHz, shell) : everything the shell talks to -- the OCL

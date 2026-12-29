@@ -1,20 +1,60 @@
 // -----------------------------------------------------------------------------
-// gc_sound.sv -- Grand Central's sound out in RTL (DBDMA_RTL_PLAN.md 3a): AWACS's
-// registers (as somerset mac_board.cc awacs_ld / awacs_st, DingusPPC's
-// Screamer), its DBDMA channel (8, dbdma_engine.sv with dev_hw) and a sink.
+// gc_sound.sv -- Grand Central's sound output: the AWACS codec's registers, the
+// sound-out DBDMA channel (channel 8, dbdma_engine.sv), and a sink that takes
+// the channel's bytes at the selected sample rate into a capture ring in DDR
+// for the ARM (kansas_arm --snd-wav / --snd-pipe, top.cc).
 //
-// The sink takes one frame (4 bytes, 16-bit stereo) per sample period at the
-// rate the sound-control register selects, as a codec would, and drops it.
-// Every byte it takes is also written to the capture ring (CAP_PA, 1 << CAP_LG
-// bytes, wrapping), for the ARM to save as a .wav.  status = {bytes written
-// [31:4], the rate code [2:0], a register quad was asked for}.
+// Written from the AWACS register layout and bit fields in Linux
+// sound/ppc/awacs.h (facts only: control, codec control, codec status, clip
+// count, byte swap; the rate field and its 44.1 kHz family), the instantiating
+// code (curio_regs.sv, curio_scsi.sv, kansas_soc.sv) and the ARM's reader
+// (arm/kansas_arm.cc); behavior cross-referenced with powermac-sim's Mac board
+// model by black-box tests (PROVENANCE.md).
 //
-// The register path is curio_regs.sv's (the same queue, op bit 5):
-//   aw_*: an AWACS register access, done in the cycle; a load's value is
-//         aw_rdata (for aw_reg), and a load of the clip register clears it
-//   reg_*: the channel's register writes, as dbdma_engine's
-// Values are as the window carries them: the CPU's big-endian word with its
-// bytes swapped (bswap32 of what the ISS's awacs_st gets / awacs_ld returns).
+// Parts of the behaviour follow MAME, used under its BSD-3-Clause license
+// (mamedev/mame commit 48971e985f2864b47188130b35f3363df959f678):
+//   src/mame/apple/awacs_macrisc.cpp: the rate code's divisors of 22.5792 MHz
+//   (512 .. 3072 = 44100 .. 7350 Hz), the codec status fields (ready bit 22,
+//   revision [15:12], manufacturer [11:8]) and control reading back as written.
+//   license:BSD-3-Clause
+//   copyright-holders:R. Belmont
+//
+//   Redistribution and use in source and binary forms, with or without
+//   modification, are permitted provided that the following conditions are
+//   met:
+//   1. Redistributions of source code must retain the above copyright
+//      notice, this list of conditions and the following disclaimer.
+//   2. Redistributions in binary form must reproduce the above copyright
+//      notice, this list of conditions and the following disclaimer in the
+//      documentation and/or other materials provided with the distribution.
+//   3. Neither the name of the copyright holder nor the names of its
+//      contributors may be used to endorse or promote products derived from
+//      this software without specific prior written permission.
+//   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+//   IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+//   TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+//   PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE COPYRIGHT
+//   HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+//   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+//   TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+//   PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+//   LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+//   NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+//   SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//
+// AWACS (a word every 16 bytes, aw_reg 0-5; values as the guest's
+// little-endian word):
+//   0 control: kept; [10:8] the sample rate (0 44100 .. 7 7350 Hz)
+//   1 codec control: kept; the codec takes a command at once, so NEWECMD
+//     (bit 24) reads 0
+//   2 codec status: 0x00403100 (valid, revision 3, manufacturer 1)
+//   3 clip count: 0 (nothing clips)
+//   4 byte swap: [0] the samples are little-endian (swapped into the capture)
+//   5 kept
+// The sink takes a stereo 16-bit frame (4 bytes) per sample period and writes
+// the ring a 16-byte line at a time: CAP_PA + (bytes written mod 2^CAP_LG).
+// status = {bytes written[31:4], the rate code, a register quad was asked for
+// (the channel has no ARM to do one: it waits for ever)}.
 // -----------------------------------------------------------------------------
 `include "soc.vh"
 module gc_sound #(parameter logic [31:0] ROM_DDR = 32'h10000000,
@@ -23,13 +63,13 @@ module gc_sound #(parameter logic [31:0] ROM_DDR = 32'h10000000,
 		  parameter logic [31:0] CLK_HZ  = 32'(`KANSAS_CLK_MHZ * 1000000))
   (input  logic                 clk,
    input  logic                 reset,
-   /* AWACS's registers */
+   /* AWACS: done in the cycle */
    input  logic                 aw_valid,
    input  logic                 aw_store,
    input  logic [2:0]           aw_reg,
    input  logic [31:0]          aw_wdata,
    output logic [31:0]          aw_rdata,
-   /* the channel's */
+   /* channel 8's registers (curio_regs.sv) */
    input  logic                 reg_valid,
    input  logic [7:0]           reg_op,
    input  logic [31:0]          reg_data,
@@ -38,7 +78,7 @@ module gc_sound #(parameter logic [31:0] ROM_DDR = 32'h10000000,
    output logic [31:0]          ch_ptr,
    output logic                 irq,        // a pulse
    output logic [31:0]          status,
-   /* memory */
+   /* memory: held until mem_rsp_valid */
    output logic                 mem_req_valid,
    output logic [`PA_WIDTH-1:0] mem_req_addr,
    output logic [4:0]           mem_req_opcode,
@@ -47,89 +87,86 @@ module gc_sound #(parameter logic [31:0] ROM_DDR = 32'h10000000,
    input  logic                 mem_rsp_valid,
    input  logic [127:0]         mem_rsp_load_data);
 
-   /* ---- AWACS ---- */
-   logic [31:0] r_snd_ctrl, n_snd_ctrl;   /* as the window carries it */
-   logic [31:0] r_codec, n_codec;         /* as the ISS holds it */
-   logic [31:0] r_clip, n_clip;
-   logic [31:0] r_bswap, n_bswap;
-   logic [31:0] r_frames, n_frames;
-   logic [31:0] t_aw_val;                 /* the ISS's value of aw_reg */
+   localparam logic [31:0] CODEC_STATUS = 32'h00403100;   /* (TEST) */
 
-   function automatic logic [31:0] bswap32(input logic [31:0] v);
-      bswap32 = {v[7:0], v[15:8], v[23:16], v[31:24]};
-   endfunction
-
-   wire [31:0] w_aw_v = bswap32(aw_wdata);
-   /* the ISS's awacs_snd_ctrl is r_snd_ctrl; its rate field is [10:8] */
-   wire [2:0] w_rate_code = r_snd_ctrl[10:8];
-   wire [31:0] w_rate = (w_rate_code == 3'd0) ? 32'd44100 :
-	       (w_rate_code == 3'd1) ? 32'd29400 :
-	       (w_rate_code == 3'd2) ? 32'd22050 :
-	       (w_rate_code == 3'd3) ? 32'd17640 :
-	       (w_rate_code == 3'd4) ? 32'd14700 :
-	       (w_rate_code == 3'd5) ? 32'd11025 :
-	       (w_rate_code == 3'd6) ? 32'd8820 : 32'd7350;
+   /* ---- AWACS's registers ---- */
+   logic [31:0] r_ctl, n_ctl;
+   logic [31:0] r_codec, n_codec;
+   logic        r_swap, n_swap;
+   logic [31:0] r_r5, n_r5;
 
    always_comb
      begin
-	n_snd_ctrl = r_snd_ctrl;
+	aw_rdata = 32'd0;
+	case(aw_reg)
+	  3'd0:
+	    begin
+	       aw_rdata = r_ctl;
+	    end
+	  3'd1:
+	    begin
+	       aw_rdata = {r_codec[31:25], 1'b0, r_codec[23:0]};
+	    end
+	  3'd2:
+	    begin
+	       aw_rdata = CODEC_STATUS;
+	    end
+	  3'd4:
+	    begin
+	       aw_rdata = {31'd0, r_swap};
+	    end
+	  3'd5:
+	    begin
+	       aw_rdata = r_r5;
+	    end
+	  default:
+	    begin
+	    end
+	endcase // case (aw_reg)
+     end // always_comb
+
+   always_comb
+     begin
+	n_ctl = r_ctl;
 	n_codec = r_codec;
-	n_clip = r_clip;
-	n_bswap = r_bswap;
-	n_frames = r_frames;
-	t_aw_val = (aw_reg == 3'd0) ? r_snd_ctrl :
-		   (aw_reg == 3'd1) ? r_codec :
-		   (aw_reg == 3'd2) ? 32'h00314000 :    /* available, Crystal, Screamer */
-		   (aw_reg == 3'd3) ? r_clip :
-		   (aw_reg == 3'd4) ? ((r_bswap != 32'd0) ? 32'd0 : 32'd1) :
-		   (aw_reg == 3'd5) ? r_frames : 32'd0;
+	n_swap = r_swap;
+	n_r5 = r_r5;
 	if(aw_valid & aw_store)
 	  begin
 	     case(aw_reg)
 	       3'd0:
 		 begin
-		    n_snd_ctrl = aw_wdata;
+		    n_ctl = aw_wdata;
 		 end
 	       3'd1:
 		 begin
-		    n_codec = w_aw_v | {8'd0, w_aw_v[15:14], 22'd0};
-		 end
-	       3'd3:
-		 begin
-		    n_clip = aw_wdata;
+		    n_codec = aw_wdata;
 		 end
 	       3'd4:
 		 begin
-		    n_bswap = aw_wdata;
+		    n_swap = aw_wdata[0];
 		 end
 	       3'd5:
 		 begin
-		    n_frames = aw_wdata;
+		    n_r5 = aw_wdata;
 		 end
 	       default:
 		 begin
 		 end
 	     endcase // case (aw_reg)
 	  end
-	else if(aw_valid & (aw_reg == 3'd3))
-	  begin
-	     n_clip = 32'd0;
-	  end
      end // always_comb
 
-   assign aw_rdata = bswap32(t_aw_val);
-
    /* ---- the channel ---- */
-   wire w_e_valid, w_e_rsp;
+   wire w_e_valid, w_e_rsp, w_out_valid, w_out_ready;
    wire [`PA_WIDTH-1:0] w_e_addr;
    wire [4:0] w_e_opcode;
    wire [127:0] w_e_data;
    wire [15:0] w_e_mask;
-   wire [31:0] w_stat0, w_stat2;
-   wire w_out_valid, w_out_ready;
    wire [7:0] w_out_byte;
+   wire [31:0] w_stat0, w_stat2;
 
-   dbdma_engine #(.ROM_DDR(ROM_DDR)) u_dbdma
+   dbdma_engine #(.ROM_DDR(ROM_DDR)) u_dma
      (
       .clk(clk),
       .reset(reset),
@@ -167,128 +204,135 @@ module gc_sound #(parameter logic [31:0] ROM_DDR = 32'h10000000,
       );
    assign ch_stat = w_stat2[31:16];
 
-   /* ---- the sink: a frame per sample period; the capture ---- */
-   logic [31:0]  r_acc, n_acc;      /* rate x cycles since the last frame */
-   logic [2:0]   r_left, n_left;    /* bytes of this frame it may still take */
-   logic [127:0] r_line, n_line;    /* the capture line being gathered */
-   logic [3:0]   r_cnt, n_cnt;      /* its bytes */
-   logic         r_full, n_full;    /* it is gathered; its write is pending */
-   logic [31:0]  r_wptr, n_wptr;    /* bytes written to the ring */
-   logic         r_quad, n_quad;
+   /* ---- the sink: a frame of credit per sample period ---- */
+   wire [2:0] w_rate = r_ctl[10:8];
+   wire [31:0] w_hz = (w_rate == 3'd0) ? 32'd44100 : (w_rate == 3'd1) ? 32'd29400 :
+	       (w_rate == 3'd2) ? 32'd22050 : (w_rate == 3'd3) ? 32'd17640 :
+	       (w_rate == 3'd4) ? 32'd14700 : (w_rate == 3'd5) ? 32'd11025 :
+	       (w_rate == 3'd6) ? 32'd8820 : 32'd7350;
 
-   wire [32:0] w_acc_next = {1'b0, r_acc} + {1'b0, w_rate};
-   wire w_tick = (w_acc_next >= {1'b0, CLK_HZ});
-   wire w_take = w_out_valid & w_out_ready;
-   wire w_c_rsp;
-   assign w_out_ready = (r_left != 3'd0) & !r_full;
+   typedef enum logic [1:0] { C_FILL = 2'd0, C_WRITE = 2'd1 } cap_t;
+   cap_t         r_cst, n_cst;
+   logic [31:0]  r_acc, n_acc;          /* the sample clock: += rate, a frame at CLK_HZ */
+   logic [3:0]   r_credit, n_credit;    /* bytes the sink may take */
+   logic [127:0] r_cbuf, n_cbuf;
+   logic [4:0]   r_cn, n_cn;            /* bytes in r_cbuf */
+   logic [31:0]  r_cwr, n_cwr;          /* bytes written to the ring */
+   logic         r_quad, n_quad;
+   logic         r_m_cap, n_m_cap;      /* the memory port is the capture's */
+   logic         r_m_eng, n_m_eng;      /* ... the channel's */
+   logic         r_m_gap, n_m_gap;      /* (a cycle between two accesses) */
+
+   assign w_out_ready = (r_cst == C_FILL) & (r_credit != 4'd0) & (r_cn != 5'd16);
+   wire w_take = w_out_ready & w_out_valid;
+   wire [3:0] w_pos = r_cn[3:0] ^ {3'd0, r_swap};
+   wire [CAP_LG-1:0] w_cap_off = r_cwr[CAP_LG-1:0];
+   wire [31:0] w_cap_pa = CAP_PA + {{(32-CAP_LG){1'b0}}, w_cap_off};
 
    always_comb
      begin
-	n_acc = w_tick ? 32'(w_acc_next - {1'b0, CLK_HZ}) : w_acc_next[31:0];
-	n_left = r_left;
-	n_line = r_line;
-	n_cnt = r_cnt;
-	n_full = r_full;
-	n_wptr = r_wptr;
-	n_quad = r_quad | w_stat0[3] | w_stat0[2];
-	/* a period with the last frame unfinished is lost (an underrun) */
+	n_cst = r_cst;
+	n_acc = r_acc + w_hz;
+	n_credit = r_credit;
+	n_cbuf = r_cbuf;
+	n_cn = r_cn;
+	n_cwr = r_cwr;
+	n_quad = r_quad | w_stat0[2] | w_stat0[3];
+	n_m_cap = r_m_cap;
+	n_m_eng = r_m_eng;
+	n_m_gap = 1'b0;
+	if(r_acc >= CLK_HZ)
+	  begin
+	     n_acc = r_acc - CLK_HZ + w_hz;
+	     /* (at most two frames ahead: no burst after the channel was idle) */
+	     n_credit = (r_credit > 4'd4) ? 4'd8 : (r_credit + 4'd4);
+	  end
 	if(w_take)
 	  begin
-	     n_left = r_left - 3'd1;
+	     n_cbuf[{w_pos, 3'd0} +: 8] = w_out_byte;
+	     n_cn = r_cn + 5'd1;
+	     n_credit = n_credit - 4'd1;
 	  end
-	else if(w_tick & (r_left == 3'd0))
+	case(r_cst)
+	  C_FILL:
+	    begin
+	       if(r_cn == 5'd16)
+		 begin
+		    n_cst = C_WRITE;
+		 end
+	    end
+	  C_WRITE:
+	    begin
+	       if(r_m_cap & mem_rsp_valid)
+		 begin
+		    n_cn = 5'd0;
+		    n_cwr = r_cwr + 32'd16;
+		    n_cst = C_FILL;
+		 end
+	    end
+	  default:
+	    begin
+	    end
+	endcase // case (r_cst)
+
+	/* the memory port: one access at a time, held until its response */
+	if((r_m_cap | r_m_eng) & mem_rsp_valid)
 	  begin
-	     n_left = 3'd4;
+	     n_m_cap = 1'b0;
+	     n_m_eng = 1'b0;
+	     n_m_gap = 1'b1;
 	  end
-	if(w_take)
+	else if(!r_m_cap & !r_m_eng & !r_m_gap)
 	  begin
-	     for(integer i = 0; i < 16; i = i + 1)
-	       begin
-		  if(r_cnt == 4'(i))
-		    begin
-		       n_line[8*i +: 8] = w_out_byte;
-		    end
-	       end
-	     n_cnt = r_cnt + 4'd1;
-	     n_full = (r_cnt == 4'd15);
-	  end
-	if(w_c_rsp)
-	  begin
-	     n_full = 1'b0;
-	     n_wptr = r_wptr + 32'd16;
+	     n_m_cap = (r_cst == C_WRITE);
+	     n_m_eng = (r_cst != C_WRITE) & w_e_valid;
 	  end
      end // always_comb
+
+   assign w_e_rsp = r_m_eng & mem_rsp_valid;
+   assign mem_req_valid = r_m_cap | r_m_eng;
+   assign mem_req_addr = r_m_cap ? `PA_WIDTH'(w_cap_pa) : w_e_addr;
+   assign mem_req_opcode = r_m_cap ? 5'd7 : w_e_opcode;
+   assign mem_req_store_data = r_m_cap ? r_cbuf : w_e_data;
+   assign mem_req_mask = r_m_cap ? 16'hffff : w_e_mask;
+   assign status = {r_cwr[31:4], w_rate, r_quad};
 
    always_ff @(posedge clk)
      begin
 	if(reset)
 	  begin
-	     r_snd_ctrl <= 32'd0;
+	     r_ctl <= 32'd0;
 	     r_codec <= 32'd0;
-	     r_clip <= 32'd0;
-	     r_bswap <= 32'd0;
-	     r_frames <= 32'd0;
+	     r_swap <= 1'b0;
+	     r_r5 <= 32'd0;
+	     r_cst <= C_FILL;
 	     r_acc <= 32'd0;
-	     r_left <= 3'd0;
-	     r_line <= 128'd0;
-	     r_cnt <= 4'd0;
-	     r_full <= 1'b0;
-	     r_wptr <= 32'd0;
+	     r_credit <= 4'd0;
+	     r_cbuf <= 128'd0;
+	     r_cn <= 5'd0;
+	     r_cwr <= 32'd0;
 	     r_quad <= 1'b0;
+	     r_m_cap <= 1'b0;
+	     r_m_eng <= 1'b0;
+	     r_m_gap <= 1'b0;
 	  end
 	else
 	  begin
-	     r_snd_ctrl <= n_snd_ctrl;
+	     r_ctl <= n_ctl;
 	     r_codec <= n_codec;
-	     r_clip <= n_clip;
-	     r_bswap <= n_bswap;
-	     r_frames <= n_frames;
+	     r_swap <= n_swap;
+	     r_r5 <= n_r5;
+	     r_cst <= n_cst;
 	     r_acc <= n_acc;
-	     r_left <= n_left;
-	     r_line <= n_line;
-	     r_cnt <= n_cnt;
-	     r_full <= n_full;
-	     r_wptr <= n_wptr;
+	     r_credit <= n_credit;
+	     r_cbuf <= n_cbuf;
+	     r_cn <= n_cn;
+	     r_cwr <= n_cwr;
 	     r_quad <= n_quad;
+	     r_m_cap <= n_m_cap;
+	     r_m_eng <= n_m_eng;
+	     r_m_gap <= n_m_gap;
 	  end
      end // always_ff
-
-   assign status = {r_wptr[31:4], w_rate_code, r_quad};
-
-   /* ---- one memory access at a time: the engine's or the capture's ---- */
-   typedef enum logic [1:0] { M_IDLE = 2'd0, M_ENG = 2'd1, M_CAP = 2'd2 } mux_t;
-   mux_t r_mux, n_mux;
-   assign w_e_rsp = (r_mux == M_ENG) & mem_rsp_valid;
-   assign w_c_rsp = (r_mux == M_CAP) & mem_rsp_valid;
-
-   always_comb
-     begin
-	n_mux = r_mux;
-	case(r_mux)
-	  M_IDLE:
-	    begin
-	       n_mux = r_full ? M_CAP : w_e_valid ? M_ENG : M_IDLE;
-	    end
-	  default:
-	    begin
-	       if(mem_rsp_valid)
-		 begin
-		    n_mux = M_IDLE;
-		 end
-	    end
-	endcase // case (r_mux)
-     end // always_comb
-
-   always_ff @(posedge clk)
-     begin
-	r_mux <= reset ? M_IDLE : n_mux;
-     end // always_ff
-
-   wire [31:0] w_cap_addr = CAP_PA | {{(32 - CAP_LG){1'b0}}, r_wptr[CAP_LG-1:0]};
-   assign mem_req_valid = (r_mux != M_IDLE);
-   assign mem_req_addr = (r_mux == M_CAP) ? {{(`PA_WIDTH - 32){1'b0}}, w_cap_addr} : w_e_addr;
-   assign mem_req_opcode = (r_mux == M_CAP) ? 5'd7 : w_e_opcode;
-   assign mem_req_store_data = (r_mux == M_CAP) ? r_line : w_e_data;
-   assign mem_req_mask = (r_mux == M_CAP) ? 16'hffff : w_e_mask;
 
 endmodule // gc_sound
